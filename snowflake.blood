@@ -1,0 +1,391 @@
+/// 64-bit Snowflake sortable identifiers (Twitter, Discord, Instagram, Sonyflake, and custom epochs/layouts)
+/// with deterministic, zero-capability (`caps: []`) monotonic generation and clock-rollback protection.
+namespace uuid_ulid
+
+/// Twitter Snowflake epoch (`2010-11-04T01:42:54.657Z`).
+pub const TWITTER_EPOCH_MS: u64 = 1_288_834_974_657u64
+
+/// Discord Snowflake epoch (`2015-01-01T00:00:00.000Z`).
+pub const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000u64
+
+/// Instagram Snowflake epoch (`2011-08-24T21:07:01.721Z`).
+pub const INSTAGRAM_EPOCH_MS: u64 = 1_314_220_021_721u64
+
+/// Sonyflake epoch (`2014-09-01T00:00:00.000Z`).
+pub const SONYFLAKE_EPOCH_MS: u64 = 1_409_529_600_000u64
+
+/// A 64-bit sortable Snowflake identifier.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Snowflake {
+    /// Raw 64-bit unsigned representation (always fits in positive `i64` for standard 63-bit layouts).
+    pub raw: u64,
+}
+
+impl std.Default for Snowflake {
+    @inline
+    fn default() -> Self {
+        Snowflake { raw: 0u64 }
+    }
+}
+
+impl std.Show for Snowflake {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_str())
+    }
+}
+
+/// Bit-layout and epoch configuration for Snowflake IDs.
+/// Default Twitter/Discord layout: 41 timestamp bits, 10 worker bits, 12 sequence bits (63 bits total; sign bit 0).
+@derive(Copy, Eq, Show)
+pub struct SnowflakeConfig {
+    /// Custom epoch in Unix milliseconds.
+    priv epoch_ms: u64,
+    /// Bit width of the millisecond timestamp delta (`1..=62`).
+    priv timestamp_bits: u8,
+    /// Bit width of the worker/machine identifier (`0..=31`).
+    priv worker_bits: u8,
+    /// Bit width of the per-millisecond sequence counter (`0..=31`).
+    priv sequence_bits: u8,
+}
+
+/// Standard Twitter Snowflake configuration (epoch `1_288_834_974_657`, 41/10/12 bit layout).
+@inline
+pub fn SnowflakeConfig.twitter() -> SnowflakeConfig {
+    SnowflakeConfig {
+        epoch_ms: TWITTER_EPOCH_MS,
+        timestamp_bits: 41u8,
+        worker_bits: 10u8,
+        sequence_bits: 12u8,
+    }
+}
+
+/// Standard Discord Snowflake configuration (epoch `1_420_070_400_000`, 41/10/12 bit layout).
+@inline
+pub fn SnowflakeConfig.discord() -> SnowflakeConfig {
+    SnowflakeConfig {
+        epoch_ms: DISCORD_EPOCH_MS,
+        timestamp_bits: 41u8,
+        worker_bits: 10u8,
+        sequence_bits: 12u8,
+    }
+}
+
+/// Construct a validated custom Snowflake bit layout (`timestamp_bits + worker_bits + sequence_bits <= 63`).
+pub fn SnowflakeConfig.custom(
+    epoch_ms: u64,
+    timestamp_bits: u8,
+    worker_bits: u8,
+    sequence_bits: u8,
+) -> SnowflakeConfig fails { ClockError } {
+    if timestamp_bits == 0u8 || timestamp_bits > 62u8 || worker_bits > 31u8 || sequence_bits > 31u8 {
+        fail ClockError.InvalidConfig
+    }
+    let total: u64 = timestamp_bits.to_u64() + worker_bits.to_u64() + sequence_bits.to_u64()
+    if total > 63u64 {
+        fail ClockError.InvalidConfig
+    }
+    SnowflakeConfig { epoch_ms, timestamp_bits, worker_bits, sequence_bits }
+}
+
+/// Configured epoch in Unix milliseconds.
+@inline
+pub fn SnowflakeConfig.epoch_ms(cfg: SnowflakeConfig) -> u64 {
+    cfg.epoch_ms
+}
+
+/// Bit width of the timestamp field.
+@inline
+pub fn SnowflakeConfig.timestamp_bits(cfg: SnowflakeConfig) -> u8 {
+    cfg.timestamp_bits
+}
+
+/// Bit width of the worker ID field.
+@inline
+pub fn SnowflakeConfig.worker_bits(cfg: SnowflakeConfig) -> u8 {
+    cfg.worker_bits
+}
+
+/// Bit width of the sequence field.
+@inline
+pub fn SnowflakeConfig.sequence_bits(cfg: SnowflakeConfig) -> u8 {
+    cfg.sequence_bits
+}
+
+/// Maximum timestamp delta representable by `cfg` (`(1 << timestamp_bits) - 1`).
+@inline
+pub fn SnowflakeConfig.max_timestamp_delta(cfg: SnowflakeConfig) -> u64 {
+    (1u64 << cfg.timestamp_bits.to_u64()) - 1u64
+}
+
+/// Maximum worker ID representable by `cfg` (`(1 << worker_bits) - 1`, or `0` if `worker_bits == 0`).
+@inline
+pub fn SnowflakeConfig.max_worker_id(cfg: SnowflakeConfig) -> u64 {
+    if cfg.worker_bits == 0u8 { 0u64 } else { (1u64 << cfg.worker_bits.to_u64()) - 1u64 }
+}
+
+/// Maximum sequence value representable by `cfg` (`(1 << sequence_bits) - 1`, or `0` if `sequence_bits == 0`).
+@inline
+pub fn SnowflakeConfig.max_sequence(cfg: SnowflakeConfig) -> u64 {
+    if cfg.sequence_bits == 0u8 { 0u64 } else { (1u64 << cfg.sequence_bits.to_u64()) - 1u64 }
+}
+
+// --- Snowflake Construction, Parsing, Formatting, Extraction ---
+
+/// Wrap a raw `u64` as a `Snowflake`.
+@inline
+pub fn Snowflake.from_u64(raw: u64) -> Snowflake {
+    Snowflake { raw }
+}
+
+/// Unwrap the underlying `u64` value.
+@inline
+pub fn Snowflake.to_u64(id: Snowflake) -> u64 {
+    id.raw
+}
+
+/// Parse an unsigned decimal Snowflake string (e.g. `"175928847299117063"`).
+pub fn Snowflake.from_str(s: str) -> Snowflake fails { ParseError } {
+    let b: [u8] = s
+    if b.len == 0u64 {
+        fail ParseError.InvalidLength { expected: 1u64, found: 0u64 }
+    }
+    if b.len > 20u64 {
+        fail ParseError.Overflow
+    }
+    let acc: u64 = 0u64
+    let max_div10: u64 = std.u64.MAX / 10u64
+    let max_rem10: u64 = std.u64.MAX % 10u64
+    for i in 0u64..b.len {
+        let ch: u8 = b[i]
+        if ch < 48u8 || ch > 57u8 {
+            fail ParseError.InvalidChar { byte: ch, at: i }
+        }
+        let digit: u64 = (ch - 48u8).to_u64()
+        if acc > max_div10 || (acc == max_div10 && digit > max_rem10) {
+            fail ParseError.Overflow
+        }
+        acc = acc * 10u64 + digit
+    }
+    Snowflake { raw: acc }
+}
+
+/// Format `id` as an unsigned base-10 string.
+@inline
+pub fn Snowflake.to_str(id: Snowflake) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(20u64)
+    b.push_u64(id.raw)
+    b.finish()
+}
+
+/// Append `id` as an unsigned base-10 integer into `out` (`std.text.Builder`).
+@inline
+pub fn Snowflake.write_str(id: Snowflake, mut out: std.text.Builder) {
+    out.push_u64(id.raw)
+}
+
+/// Compose a `Snowflake` explicitly from `(timestamp_ms, worker_id, sequence)` under `cfg`.
+pub fn Snowflake.compose(
+    cfg: SnowflakeConfig,
+    timestamp_ms: u64,
+    worker_id: u64,
+    sequence: u64,
+) -> Snowflake fails { ClockError } {
+    if timestamp_ms < cfg.epoch_ms {
+        fail ClockError.ClockMovedBackwards { last_ms: cfg.epoch_ms, now_ms: timestamp_ms }
+    }
+    let delta: u64 = timestamp_ms - cfg.epoch_ms
+    let max_delta: u64 = cfg.max_timestamp_delta()
+    if delta > max_delta {
+        fail ClockError.TimestampOverflow { max_ms: cfg.epoch_ms + max_delta, now_ms: timestamp_ms }
+    }
+    if worker_id > cfg.max_worker_id() {
+        fail ClockError.InvalidConfig
+    }
+    if sequence > cfg.max_sequence() {
+        fail ClockError.SequenceOverflow
+    }
+    let ts_shift: u64 = cfg.worker_bits.to_u64() + cfg.sequence_bits.to_u64()
+    let raw: u64 = (delta << ts_shift) | (worker_id << cfg.sequence_bits.to_u64()) | sequence
+    Snowflake { raw }
+}
+
+/// Extract the Unix epoch millisecond timestamp embedded in `id` under `cfg`.
+@inline
+pub fn Snowflake.extract_timestamp_ms(id: Snowflake, cfg: SnowflakeConfig) -> u64 {
+    let ts_shift: u64 = cfg.worker_bits.to_u64() + cfg.sequence_bits.to_u64()
+    cfg.epoch_ms + ((id.raw >> ts_shift) & cfg.max_timestamp_delta())
+}
+
+/// Extract the worker/machine ID embedded in `id` under `cfg`.
+@inline
+pub fn Snowflake.extract_worker_id(id: Snowflake, cfg: SnowflakeConfig) -> u64 {
+    (id.raw >> cfg.sequence_bits.to_u64()) & cfg.max_worker_id()
+}
+
+/// Extract the per-millisecond sequence number embedded in `id` under `cfg`.
+@inline
+pub fn Snowflake.extract_sequence(id: Snowflake, cfg: SnowflakeConfig) -> u64 {
+    id.raw & cfg.max_sequence()
+}
+
+// --- Stateful Monotonic Generator ---
+
+/// Stateful, pure (`caps: []`) Snowflake ID generator with clock-rollback and sequence-overflow protection.
+@derive(Copy, Eq, Show)
+pub struct SnowflakeGenerator {
+    priv config: SnowflakeConfig,
+    priv worker_id: u64,
+    priv last_ts_ms: u64,
+    priv sequence: u64,
+    priv has_generated: bool,
+}
+
+/// Create a `SnowflakeGenerator` with configuration `cfg` and `worker_id`.
+/// Fails with `ClockError.InvalidConfig` if `worker_id` exceeds `cfg.max_worker_id()`.
+pub fn SnowflakeGenerator.new(cfg: SnowflakeConfig, worker_id: u64) -> SnowflakeGenerator fails { ClockError } {
+    if worker_id > cfg.max_worker_id() {
+        fail ClockError.InvalidConfig
+    }
+    SnowflakeGenerator {
+        config: cfg,
+        worker_id,
+        last_ts_ms: cfg.epoch_ms,
+        sequence: 0u64,
+        has_generated: false,
+    }
+}
+
+/// Create a Twitter-layout Snowflake generator (`worker_id` in `0..=1023`).
+@inline
+pub fn SnowflakeGenerator.twitter(worker_id: u64) -> SnowflakeGenerator fails { ClockError } {
+    SnowflakeGenerator.new(SnowflakeConfig.twitter(), worker_id)?
+}
+
+/// Create a Twitter-layout Snowflake generator from 5-bit `datacenter_id` (`0..=31`) and 5-bit `machine_id` (`0..=31`).
+pub fn SnowflakeGenerator.twitter_dc(datacenter_id: u64, machine_id: u64) -> SnowflakeGenerator fails { ClockError } {
+    if datacenter_id > 31u64 || machine_id > 31u64 {
+        fail ClockError.InvalidConfig
+    }
+    SnowflakeGenerator.new(SnowflakeConfig.twitter(), (datacenter_id << 5u64) | machine_id)?
+}
+
+/// Create a Discord-layout Snowflake generator (`worker_id` in `0..=1023`).
+@inline
+pub fn SnowflakeGenerator.discord(worker_id: u64) -> SnowflakeGenerator fails { ClockError } {
+    SnowflakeGenerator.new(SnowflakeConfig.discord(), worker_id)?
+}
+
+/// Inspect the generator's configuration.
+@inline
+pub fn SnowflakeGenerator.config(g: SnowflakeGenerator) -> SnowflakeConfig {
+    g.config
+}
+
+/// Inspect the generator's worker ID.
+@inline
+pub fn SnowflakeGenerator.worker_id(g: SnowflakeGenerator) -> u64 {
+    g.worker_id
+}
+
+/// Inspect the last timestamp in milliseconds emitted by this generator (or `epoch_ms` before first call).
+@inline
+pub fn SnowflakeGenerator.last_timestamp_ms(g: SnowflakeGenerator) -> u64 {
+    g.last_ts_ms
+}
+
+/// Inspect the current sequence counter.
+@inline
+pub fn SnowflakeGenerator.sequence(g: SnowflakeGenerator) -> u64 {
+    g.sequence
+}
+
+/// Generate the next strictly monotonic Snowflake ID for `now_ms`.
+/// Fails with:
+/// - `ClockError.ClockMovedBackwards` if `now_ms < epoch_ms` or `now_ms < last_ts_ms`
+/// - `ClockError.TimestampOverflow` if `now_ms - epoch_ms` overflows `timestamp_bits`
+/// - `ClockError.SequenceOverflow` if all sequence numbers in `now_ms` have been exhausted
+pub fn SnowflakeGenerator.generate(mut g: SnowflakeGenerator, now_ms: u64) -> Snowflake fails { ClockError } {
+    if now_ms < g.config.epoch_ms {
+        fail ClockError.ClockMovedBackwards { last_ms: g.config.epoch_ms, now_ms }
+    }
+    if g.has_generated && now_ms < g.last_ts_ms {
+        fail ClockError.ClockMovedBackwards { last_ms: g.last_ts_ms, now_ms }
+    }
+    let delta: u64 = now_ms - g.config.epoch_ms
+    let max_delta: u64 = g.config.max_timestamp_delta()
+    if delta > max_delta {
+        fail ClockError.TimestampOverflow { max_ms: g.config.epoch_ms + max_delta, now_ms }
+    }
+    let max_seq: u64 = g.config.max_sequence()
+    if g.has_generated && now_ms == g.last_ts_ms {
+        if g.sequence >= max_seq {
+            fail ClockError.SequenceOverflow
+        }
+        g.sequence += 1u64
+    } else {
+        g.last_ts_ms = now_ms
+        g.sequence = 0u64
+        g.has_generated = true
+    }
+    let ts_shift: u64 = g.config.worker_bits.to_u64() + g.config.sequence_bits.to_u64()
+    Snowflake {
+        raw: (delta << ts_shift) | (g.worker_id << g.config.sequence_bits.to_u64()) | g.sequence,
+    }
+}
+
+/// Generate the next strictly monotonic Snowflake ID, automatically rolling over into `last_ts_ms + 1`
+/// on sequence exhaustion or clamping backward clock drift to `last_ts_ms` (failing only on timestamp overflow).
+pub fn SnowflakeGenerator.generate_monotonic(mut g: SnowflakeGenerator, now_ms: u64) -> Snowflake fails { ClockError } {
+    let eff_ms: u64 = if now_ms < g.config.epoch_ms {
+        g.config.epoch_ms
+    } else {
+        now_ms
+    }
+    let target_ms: u64 = if g.has_generated && eff_ms < g.last_ts_ms {
+        g.last_ts_ms
+    } else {
+        eff_ms
+    }
+    let max_seq: u64 = g.config.max_sequence()
+    let next_ms: u64 = target_ms
+    let next_seq: u64 = 0u64
+    if g.has_generated && target_ms == g.last_ts_ms {
+        if g.sequence < max_seq {
+            next_seq = g.sequence + 1u64
+        } else {
+            next_ms = g.last_ts_ms + 1u64
+            next_seq = 0u64
+        }
+    }
+    let delta: u64 = next_ms - g.config.epoch_ms
+    let max_delta: u64 = g.config.max_timestamp_delta()
+    if delta > max_delta {
+        fail ClockError.TimestampOverflow { max_ms: g.config.epoch_ms + max_delta, now_ms: next_ms }
+    }
+    g.last_ts_ms = next_ms
+    g.sequence = next_seq
+    g.has_generated = true
+    let ts_shift: u64 = g.config.worker_bits.to_u64() + g.config.sequence_bits.to_u64()
+    Snowflake {
+        raw: (delta << ts_shift) | (g.worker_id << g.config.sequence_bits.to_u64()) | next_seq,
+    }
+}
+
+/// Extract timestamp in Unix ms from `id` using this generator's configuration.
+@inline
+pub fn SnowflakeGenerator.extract_timestamp_ms(g: SnowflakeGenerator, id: Snowflake) -> u64 {
+    id.extract_timestamp_ms(g.config)
+}
+
+/// Extract worker ID from `id` using this generator's configuration.
+@inline
+pub fn SnowflakeGenerator.extract_worker_id(g: SnowflakeGenerator, id: Snowflake) -> u64 {
+    id.extract_worker_id(g.config)
+}
+
+/// Extract sequence number from `id` using this generator's configuration.
+@inline
+pub fn SnowflakeGenerator.extract_sequence(g: SnowflakeGenerator, id: Snowflake) -> u64 {
+    id.extract_sequence(g.config)
+}

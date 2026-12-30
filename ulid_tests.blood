@@ -1,0 +1,151 @@
+/// Comprehensive ULID & Crockford Base32 conformance test suite (ULID spec + `ulid-rs`).
+namespace uuid_ulid
+
+test "ULID spec canonical vector and nil/max" {
+    let u: Ulid = Ulid.from_str("01ARYZ6S41TSV4RRFFQ69G5FAV")?
+    assert u.timestamp_ms() == 1_469_918_176_385u64
+    assert u.to_str() == "01ARYZ6S41TSV4RRFFQ69G5FAV"
+    assert u.to_u128_pair() == (0x0156_3df3_6481_d676u64, 0x4c61_efb9_9302_bd5bu64)
+
+    let (rhi, rlo) = u.random_parts()
+    assert Ulid.from_parts(u.timestamp_ms(), rhi, rlo) == u
+
+    let nil: Ulid = Ulid.nil()
+    let max: Ulid = Ulid.max()
+    assert nil.is_nil() && !nil.is_max()
+    assert max.is_max() && !max.is_nil()
+    assert nil.to_str() == "00000000000000000000000000"
+    assert max.to_str() == "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+    assert Ulid.from_str("00000000000000000000000000")? == nil
+    assert Ulid.from_str("7ZZZZZZZZZZZZZZZZZZZZZZZZZ")? == max
+    assert max.to_bytes() == [0xffu8; 16]
+    let def: Ulid = std.Default.default()
+    assert def == nil
+}
+
+test "ulid-rs reference vectors, bytes, and lossless UUID interop" {
+    let u1: Ulid = Ulid.from_u128_pair(0x4141_4141_4141_4141u64, 0x4141_4141_4141_4141u64)
+    assert u1.to_str() == "21850M2GA1850M2GA1850M2GA1"
+    assert Ulid.from_str("21850M2GA1850M2GA1850M2GA1")? == u1
+
+    let u2: Ulid = Ulid.from_u128_pair(0x4d4e_3850_5144_4a59u64, 0x4542_3433_5a41_3756u64)
+    assert u2.to_str() == "2D9RW50MA499CMAGHM6DD42DTP"
+    assert Ulid.from_str("2D9RW50MA499CMAGHM6DD42DTP")? == u2
+    assert Ulid.from_str("2d9rw50ma499cmaghm6dd42dtp")? == u2
+
+    let u3: Ulid = Ulid.from_str("01D39ZY06FGSCTVN4T2V9PKHFZ")?
+    assert u3.to_str() == "01D39ZY06FGSCTVN4T2V9PKHFZ"
+    assert Ulid.from_bytes(u3.to_bytes()) == u3
+    assert Ulid.from_slice(u3.to_bytes())? == u3
+
+    let as_uuid: Uuid = u3.to_uuid()
+    assert Ulid.from_uuid(as_uuid) == u3
+    assert as_uuid.to_bytes() == u3.to_bytes()
+    assert "${u3}" == "01D39ZY06FGSCTVN4T2V9PKHFZ"
+
+    let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    u3.write_str(mut b)
+    assert b.finish() == "01D39ZY06FGSCTVN4T2V9PKHFZ"
+}
+
+test "Crockford Base32 case-insensitivity, I/L/O normalization, strict mode, and 128-bit overflow" {
+    let canonical: Ulid = Ulid.from_str("01010101010101010101010101")?
+    assert Ulid.from_str("OiOlOIOloI0101010101010101")? == canonical
+    assert Ulid.from_str("olOlOiOIoL0101010101010101")? == canonical
+    assert Ulid.from_str("OIoiILil010101010101010101")? == Ulid.from_str("01011111010101010101010101")?
+
+    assert Ulid.from_str("o0000000000000000000000000")? == Ulid.nil()
+    assert Ulid.from_str("l0000000000000000000000000")? == Ulid.from_str("10000000000000000000000000")?
+    assert Ulid.from_str("7zzzzzzzzzzzzzzzzzzzzzzzzz")? == Ulid.max()
+
+    assert Ulid.from_str_strict("01d39zy06fgsctvn4t2v9pkhfz")? == Ulid.from_str("01D39ZY06FGSCTVN4T2V9PKHFZ")?
+    assert (try Ulid.from_str_strict("2D9RW50LA499CMAGHM6DD42DTP")) is .Err(.InvalidChar { at: 7u64, .. })
+    assert (try Ulid.from_str_strict("2D9RW50IA499CMAGHM6DD42DTP")) is .Err(.InvalidChar { at: 7u64, .. })
+    assert (try Ulid.from_str_strict("2D9RW50OA499CMAGHM6DD42DTP")) is .Err(.InvalidChar { at: 7u64, .. })
+
+    assert (try Ulid.from_str("01D39ZY06FGSCTVN4T2V9PKHFU")) is .Err(.InvalidChar { at: 25u64, .. })
+    assert (try Ulid.from_str("2D9RW50[A499CMAGHM6DD42DTP")) is .Err(.InvalidChar { at: 7u64, .. })
+
+    assert (try Ulid.from_str("80000000000000000000000000")) is .Err(.Overflow)
+    assert (try Ulid.from_str("ZZZZZZZZZZZZZZZZZZZZZZZZZZ")) is .Err(.Overflow)
+
+    assert (try Ulid.from_str("")) is .Err(.InvalidLength { expected: 26u64, found: 0u64 })
+    assert (try Ulid.from_str("2D9RW50MA499CMAGHM6DD42DT")) is .Err(.InvalidLength { expected: 26u64, found: 25u64 })
+    assert (try Ulid.from_str("2D9RW50MA499CMAGHM6DD42DTPP")) is .Err(.InvalidLength { expected: 26u64, found: 27u64 })
+}
+
+test "ULID monotonic increment, carry across lo->random_hi, and same-ms overflow" {
+    let u1: Ulid = Ulid.from_str("01BX5ZZKBKAZZZZZZZZZZZZZZZ")?
+    let u1_next: Ulid = u1.increment()?
+    assert u1_next.to_str() == "01BX5ZZKBKB000000000000000"
+    assert u1_next.timestamp_ms() == u1.timestamp_ms()
+
+    let boundary: Ulid = Ulid.from_parts(1_700_000_000_000u64, 0x0041u16, std.u64.MAX)
+    let after_boundary: Ulid = boundary.increment()?
+    assert after_boundary == Ulid.from_parts(1_700_000_000_000u64, 0x0042u16, 0u64)
+
+    let u2: Ulid = Ulid.from_str("01BX5ZZKBKZZZZZZZZZZZZZZZX")?
+    let u2_y: Ulid = u2.increment()?
+    assert u2_y.to_str() == "01BX5ZZKBKZZZZZZZZZZZZZZZY"
+    let u2_z: Ulid = u2_y.increment()?
+    assert u2_z.to_str() == "01BX5ZZKBKZZZZZZZZZZZZZZZZ"
+    assert u2_z.try_increment() == .None
+
+    let ovf_str: str = try {
+        let _ = u2_z.increment()?
+        ""
+    } catch {
+        UlidOverflow { next_hi, next_lo, .. } => Ulid.from_u128_pair(next_hi, next_lo).to_str(),
+    }
+    assert ovf_str == "01BX5ZZKBM0000000000000000"
+
+    let max_sat: Ulid = try {
+        let _ = Ulid.max().increment()?
+        Ulid.nil()
+    } catch {
+        UlidOverflow { next_hi, next_lo, .. } => Ulid.from_u128_pair(next_hi, next_lo),
+    }
+    assert max_sat == Ulid.max()
+}
+
+test "UlidGenerator monotonic generation, clock rollback, and overflow handling" {
+    let g1: UlidGenerator = UlidGenerator.seeded(99u64)
+    let g2: UlidGenerator = UlidGenerator.seeded(99u64)
+    let batch1: Vec<Ulid> = g1.next_batch(1_700_000_000_000u64, 16u64)?
+    let batch2: Vec<Ulid> = g2.next_batch(1_700_000_000_000u64, 16u64)?
+    for i in 0u64..16u64 {
+        assert batch1[i] == batch2[i]
+        assert batch1[i].timestamp_ms() == 1_700_000_000_000u64
+        if i > 0u64 {
+            assert batch1[i - 1u64] < batch1[i]
+            assert batch1[i - 1u64].to_str() < batch1[i].to_str()
+        }
+    }
+
+    let rolled: Ulid = g1.next(1_600_000_000_000u64)?
+    assert batch1[15u64] < rolled
+    assert rolled.timestamp_ms() == 1_700_000_000_000u64
+    assert g1.last_emitted() == .Some(rolled)
+
+    let maxed: Ulid = Ulid.from_parts(5000u64, 0xffffu16, std.u64.MAX)
+    let g_ovf: UlidGenerator = UlidGenerator.with_previous(7u64, maxed)
+    assert (try g_ovf.next(5000u64)) is .Err(UlidOverflow { timestamp_ms: 5000u64, .. })
+    let advanced: Ulid = g_ovf.next_or_advance(5000u64)
+    assert advanced.timestamp_ms() == 5001u64
+    assert advanced.random_parts() == (0u16, 0u64)
+    assert maxed < advanced
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_ulid_hot_path() -> bool fails { ParseError, UlidOverflow } {
+    let raw: [u8] = "01ARYZ6S41TSV4RRFFQ69G5FAV"
+    let u: Ulid = Ulid.parse_ascii(raw)?
+    let enc: [u8; 26] = u.encode_bytes()
+    let reparsed: Ulid = Ulid.parse_ascii(enc)?
+    let inc: Ulid = u.increment()?
+    u == reparsed && u < inc
+}
+
+test "Ulid hot parse/encode/increment executes with zero heap allocations" {
+    assert zero_alloc_ulid_hot_path()?
+}

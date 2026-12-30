@@ -1,0 +1,294 @@
+/// KSUID (K-Sortable Unique Identifier, Segment specification): 20 bytes
+/// (4-byte big-endian timestamp offset from epoch `1_400_000_000` + 16-byte random payload),
+/// canonically encoded as a zero-padded 27-character Base62 string (`0-9A-Za-z`).
+namespace uuid_ulid
+
+/// Segment KSUID epoch offset in Unix seconds (`2014-05-13T16:53:20Z`).
+pub const KSUID_EPOCH: u64 = 1_400_000_000u64
+
+/// Binary length of a KSUID in bytes (4-byte timestamp + 16-byte payload).
+pub const KSUID_BYTE_LEN: u64 = 20u64
+
+/// Canonical Base62 string length of a KSUID (always zero-padded to 27 characters).
+pub const KSUID_STR_LEN: u64 = 27u64
+
+/// `62^5` chunk radix used for fast 160-bit Base62 encoding and decoding (`< 2^30`, fits in `u64` with 32-bit limbs).
+priv const KSUID_BASE62_POW5: u64 = 916_132_832u64
+
+/// A 20-byte K-Sortable Unique Identifier stored in big-endian field order so derived
+/// `std.Ord` matches exact 20-byte binary order and 27-char Base62 lexicographical order.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Ksuid {
+    /// 32-bit unsigned seconds since `KSUID_EPOCH` (`1_400_000_000`).
+    pub ts: u32,
+    /// High 64 bits of the 128-bit payload (bytes `4..12`).
+    pub payload_hi: u64,
+    /// Low 64 bits of the 128-bit payload (bytes `12..20`).
+    pub payload_lo: u64,
+}
+
+impl std.Default for Ksuid {
+    @inline
+    fn default() -> Self {
+        Ksuid.nil()
+    }
+}
+
+impl std.Show for Ksuid {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_str())
+    }
+}
+
+// --- Constructors & Accessors ---
+
+/// The all-zero Nil KSUID (`000000000000000000000000000`).
+@inline
+pub fn Ksuid.nil() -> Ksuid {
+    Ksuid { ts: 0u32, payload_hi: 0u64, payload_lo: 0u64 }
+}
+
+/// The all-ones Max KSUID (`aWgEPTl1tmebfsQzFP4bxwgy80V`).
+@inline
+pub fn Ksuid.max() -> Ksuid {
+    Ksuid { ts: std.u32.MAX, payload_hi: std.u64.MAX, payload_lo: std.u64.MAX }
+}
+
+/// Construct a KSUID from Unix seconds (`unix_secs >= KSUID_EPOCH`) and a 16-byte random payload.
+/// Fails with `ClockError` if `unix_secs` precedes `KSUID_EPOCH` or overflows 32 bits past `KSUID_EPOCH`.
+@inline
+pub fn Ksuid.from_parts(unix_secs: u64, payload16: [u8; 16]) -> Ksuid fails { ClockError } {
+    if unix_secs < KSUID_EPOCH {
+        fail ClockError.ClockMovedBackwards { last_ms: KSUID_EPOCH, now_ms: unix_secs }
+    }
+    let delta: u64 = unix_secs - KSUID_EPOCH
+    if delta > std.u32.MAX.to_u64() {
+        fail ClockError.TimestampOverflow {
+            max_ms: KSUID_EPOCH + std.u32.MAX.to_u64(),
+            now_ms: unix_secs,
+        }
+    }
+    Ksuid {
+        ts: delta.to_u32(),
+        payload_hi: load_u64_be(payload16, 0u64),
+        payload_lo: load_u64_be(payload16, 8u64),
+    }
+}
+
+/// Construct a KSUID from a raw 32-bit epoch-adjusted timestamp and 16-byte payload (infallible).
+@inline
+pub fn Ksuid.from_raw_parts(raw_ts: u32, payload16: [u8; 16]) -> Ksuid {
+    Ksuid {
+        ts: raw_ts,
+        payload_hi: load_u64_be(payload16, 0u64),
+        payload_lo: load_u64_be(payload16, 8u64),
+    }
+}
+
+/// Construct a KSUID from 20 big-endian bytes.
+@inline
+pub fn Ksuid.from_bytes(bytes: [u8; 20]) -> Ksuid {
+    Ksuid {
+        ts: load_u32_be(bytes, 0u64),
+        payload_hi: load_u64_be(bytes, 4u64),
+        payload_lo: load_u64_be(bytes, 12u64),
+    }
+}
+
+/// Return the 20 big-endian bytes of `k`.
+@inline
+pub fn Ksuid.to_bytes(k: Ksuid) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    store_u32_be(mut out, 0u64, k.ts)
+    store_u64_be(mut out, 4u64, k.payload_hi)
+    store_u64_be(mut out, 12u64, k.payload_lo)
+    out
+}
+
+/// Construct a KSUID from a 20-byte big-endian slice.
+@inline
+pub fn Ksuid.from_slice(bytes: [u8]) -> Ksuid fails { ParseError } {
+    if bytes.len != KSUID_BYTE_LEN {
+        fail ParseError.InvalidLength { expected: KSUID_BYTE_LEN, found: bytes.len }
+    }
+    Ksuid {
+        ts: load_u32_be(bytes, 0u64),
+        payload_hi: load_u64_be(bytes, 4u64),
+        payload_lo: load_u64_be(bytes, 12u64),
+    }
+}
+
+/// Return the Unix timestamp in seconds (`KSUID_EPOCH + k.ts`).
+@inline
+pub fn Ksuid.timestamp(k: Ksuid) -> u64 {
+    KSUID_EPOCH + k.ts.to_u64()
+}
+
+/// Return the raw 32-bit KSUID timestamp offset from `KSUID_EPOCH`.
+@inline
+pub fn Ksuid.raw_timestamp(k: Ksuid) -> u32 {
+    k.ts
+}
+
+/// Return the 16-byte random payload of `k`.
+@inline
+pub fn Ksuid.payload(k: Ksuid) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    store_u64_be(mut out, 0u64, k.payload_hi)
+    store_u64_be(mut out, 8u64, k.payload_lo)
+    out
+}
+
+/// True iff all 160 bits are zero.
+@inline
+pub fn Ksuid.is_nil(k: Ksuid) -> bool {
+    k.ts == 0u32 && k.payload_hi == 0u64 && k.payload_lo == 0u64
+}
+
+/// True iff all 160 bits are one.
+@inline
+pub fn Ksuid.is_max(k: Ksuid) -> bool {
+    k.ts == std.u32.MAX && k.payload_hi == std.u64.MAX && k.payload_lo == std.u64.MAX
+}
+
+// --- Base62 Encoding & Decoding (27 chars, radix 62^5 chunked) ---
+
+/// Write `k` as a canonical zero-padded 27-character Base62 byte sequence into `out[0..27]`.
+/// Uses 5-digit radix-`62^5` chunk division on five 32-bit big-endian limbs (30 divisions total).
+pub fn Ksuid.write_bytes(k: Ksuid, mut out: [u8]) requires out.len >= KSUID_STR_LEN {
+    let w: [u32; 5] = [
+        k.ts,
+        (k.payload_hi >> 32u64).to_u32(),
+        (k.payload_hi & 0xffff_ffffu64).to_u32(),
+        (k.payload_lo >> 32u64).to_u32(),
+        (k.payload_lo & 0xffff_ffffu64).to_u32(),
+    ]
+    let pos: u64 = 27u64
+    // Extract 5 chunks of 5 Base62 digits = 25 least-significant digits.
+    for _ in 0u64..5u64 {
+        let rem: u64 = 0u64
+        for j in 0u64..5u64 {
+            let cur: u64 = (rem << 32u64) | w[j].to_u64()
+            w[j] = (cur / KSUID_BASE62_POW5).to_u32()
+            rem = cur % KSUID_BASE62_POW5
+        }
+        let r: u64 = rem
+        pos -= 5u64
+        out[pos + 4u64] = BASE62_ENCODE[r % 62u64]
+        r /= 62u64
+        out[pos + 3u64] = BASE62_ENCODE[r % 62u64]
+        r /= 62u64
+        out[pos + 2u64] = BASE62_ENCODE[r % 62u64]
+        r /= 62u64
+        out[pos + 1u64] = BASE62_ENCODE[r % 62u64]
+        r /= 62u64
+        out[pos] = BASE62_ENCODE[r % 62u64]
+    }
+    // Remaining quotient fits in `w[4] < 62^2 = 3844`.
+    let top: u64 = w[4].to_u64()
+    out[1] = BASE62_ENCODE[top % 62u64]
+    out[0] = BASE62_ENCODE[top / 62u64]
+}
+
+/// Encode `k` as a stack-allocated `[u8; 27]` Base62 byte array (zero heap allocations).
+@inline
+pub fn Ksuid.encode_bytes(k: Ksuid) -> [u8; 27] {
+    let out: [u8; 27] = [0u8; 27]
+    k.write_bytes(mut out)
+    out
+}
+
+/// Append the 27-character Base62 representation of `k` into `out` (`std.text.Builder`).
+@inline
+pub fn Ksuid.write_str(k: Ksuid, mut out: std.text.Builder) {
+    let buf: [u8; 27] = k.encode_bytes()
+    push_ascii_bytes(mut out, buf)
+}
+
+/// Format `k` as its canonical 27-character Base62 string.
+@inline
+pub fn Ksuid.to_str(k: Ksuid) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(KSUID_STR_LEN)
+    k.write_str(mut b)
+    b.finish()
+}
+
+/// Parse a canonical 27-character Base62 KSUID from ASCII bytes.
+/// Validates length, strict Base62 alphabet (`0-9A-Za-z`), and exact 160-bit overflow (`<= 2^160 - 1`).
+pub fn Ksuid.parse_ascii(b: [u8]) -> Ksuid fails { ParseError } {
+    if b.len != KSUID_STR_LEN {
+        fail ParseError.InvalidLength { expected: KSUID_STR_LEN, found: b.len }
+    }
+    let d: [u8; 27] = [0u8; 27]
+    for i in 0u64..27u64 {
+        let ch: u8 = b[i]
+        let dec: u8 = BASE62_DECODE[ch.to_u64()]
+        if dec == LUT_INVALID {
+            fail ParseError.InvalidChar { byte: ch, at: i }
+        }
+        d[i] = dec
+    }
+    let top2: u32 = (d[0].to_u64() * 62u64 + d[1].to_u64()).to_u32()
+    let w: [u32; 5] = [0u32, 0u32, 0u32, 0u32, top2]
+    let idx: u64 = 2u64
+    for _ in 0u64..5u64 {
+        let chunk: u64 = ((((d[idx].to_u64() * 62u64 + d[idx + 1u64].to_u64()) * 62u64
+            + d[idx + 2u64].to_u64()) * 62u64
+            + d[idx + 3u64].to_u64()) * 62u64
+            + d[idx + 4u64].to_u64())
+        idx += 5u64
+        let carry: u64 = chunk
+        let j: u64 = 5u64
+        while j > 0u64 {
+            j -= 1u64
+            let prod: u64 = w[j].to_u64() * KSUID_BASE62_POW5 + carry
+            w[j] = (prod & 0xffff_ffffu64).to_u32()
+            carry = prod >> 32u64
+        }
+        if carry != 0u64 {
+            fail ParseError.Overflow
+        }
+    }
+    Ksuid {
+        ts: w[0],
+        payload_hi: (w[1].to_u64() << 32u64) | w[2].to_u64(),
+        payload_lo: (w[3].to_u64() << 32u64) | w[4].to_u64(),
+    }
+}
+
+/// Parse a canonical 27-character Base62 KSUID string.
+@inline
+pub fn Ksuid.from_str(s: str) -> Ksuid fails { ParseError } {
+    let b: [u8] = s
+    Ksuid.parse_ascii(b)?
+}
+
+// --- Deterministic Seeded Generator (caps: []) ---
+
+/// Pure, deterministic (`caps: []`) KSUID generator backed by `Xoroshiro128`.
+@derive(Copy, Eq, Show)
+pub struct KsuidGenerator {
+    priv rng: Xoroshiro128,
+}
+
+/// Create a `KsuidGenerator` seeded with `seed`.
+pub fn KsuidGenerator.seeded(seed: u64) -> KsuidGenerator {
+    KsuidGenerator { rng: Xoroshiro128.seeded(seed) }
+}
+
+/// Generate the next KSUID for `unix_secs`.
+@inline
+pub fn KsuidGenerator.next(mut g: KsuidGenerator, unix_secs: u64) -> Ksuid fails { ClockError } {
+    let payload: [u8; 16] = g.rng.next_bytes16()
+    Ksuid.from_parts(unix_secs, payload)?
+}
+
+/// Generate a batch of `count` KSUIDs for `unix_secs`.
+pub fn KsuidGenerator.next_batch(mut g: KsuidGenerator, unix_secs: u64, count: u64) -> Vec<Ksuid> fails { ClockError } {
+    let out: Vec<Ksuid> = Vec.with_capacity<Ksuid>(count)
+    for _ in 0u64..count {
+        out.push(g.next(unix_secs)?)
+    }
+    out
+}

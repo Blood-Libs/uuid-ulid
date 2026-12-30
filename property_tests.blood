@@ -1,0 +1,192 @@
+/// Property and fuzz tests using `std.Tape`: verifies lossless roundtrips, lexicographical
+/// sort equivalence, and trap-free parsing on arbitrary inputs across all identifier types.
+namespace uuid_ulid
+
+/// Helper to draw an arbitrary `Vec<u8>` of length `0..=max_len` from `t`.
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+/// Helper to draw a random 64-bit word from `t`.
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+test "property: arbitrary bytes never trap on Uuid, Ulid, and Ksuid parsers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 50u64)
+        let slice: [u8] = raw.view_of()
+        let r_uuid: Result<Uuid, ParseError> = try Uuid.parse_ascii(slice)
+        let r_ulid: Result<Ulid, ParseError> = try Ulid.parse_ascii(slice)
+        let r_ksuid: Result<Ksuid, ParseError> = try Ksuid.parse_ascii(slice)
+        let r_uslice: Result<Uuid, ParseError> = try Uuid.from_slice(slice)
+        let r_ule: Result<Uuid, ParseError> = try Uuid.from_slice_le(slice)
+        let r_ulslice: Result<Ulid, ParseError> = try Ulid.from_slice(slice)
+        let r_kslice: Result<Ksuid, ParseError> = try Ksuid.from_slice(slice)
+        assert r_uuid.is_ok() || r_uuid.is_err()
+        assert r_ulid.is_ok() || r_ulid.is_err()
+        assert r_ksuid.is_ok() || r_ksuid.is_err()
+        assert r_uslice.is_ok() == (raw.len() == 16u64)
+        assert r_ule.is_ok() == (raw.len() == 16u64)
+        assert r_ulslice.is_ok() == (raw.len() == 16u64)
+        assert r_kslice.is_ok() == (raw.len() == 20u64)
+    }
+}
+
+test "property: arbitrary Uuid roundtrips all encodings and preserves Ord == text order" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let u: Uuid = Uuid.from_u64_pair(draw_u64(mut t), draw_u64(mut t))
+        assert Uuid.parse(u.to_hyphenated())? == u
+        assert Uuid.parse(u.to_hyphenated_upper())? == u
+        assert Uuid.parse(u.to_simple())? == u
+        assert Uuid.parse(u.to_simple_upper())? == u
+        assert Uuid.parse(u.to_braced())? == u
+        assert Uuid.parse(u.to_braced_upper())? == u
+        assert Uuid.parse(u.to_urn())? == u
+        assert Uuid.parse(u.to_urn_upper())? == u
+        assert Uuid.from_bytes(u.to_bytes()) == u
+        assert Uuid.from_bytes_le(u.to_bytes_le()) == u
+        let (d1, d2, d3, d4) = u.to_fields()
+        assert Uuid.from_fields(d1, d2, d3, d4) == u
+        let (l1, l2, l3, l4) = u.to_fields_le()
+        assert Uuid.from_fields_le(l1, l2, l3, l4) == u
+        assert Uuid.from_std(u.to_std()) == u
+
+        let v: Uuid = Uuid.from_u64_pair(draw_u64(mut t), draw_u64(mut t))
+        let ord_u: Ordering = std.Ord.cmp(u, v)
+        let ord_s: Ordering = std.Ord.cmp(u.to_hyphenated(), v.to_hyphenated())
+        assert ord_u is Ordering.Less && ord_s is Ordering.Less
+            || ord_u is Ordering.Equal && ord_s is Ordering.Equal
+            || ord_u is Ordering.Greater && ord_s is Ordering.Greater
+    }
+}
+
+test "property: Uuid v1, v6, and v7 roundtrip timestamps and metadata" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let ticks: u64 = draw_u64(mut t) & 0x0fff_ffff_ffff_ffffu64
+        let cs: u16 = (t.pick(16384u64)).to_u16()
+        let node: [u8; 6] = [
+            t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+            t.pick(256u64).to_u8(), t.pick(256u64).to_u8(), t.pick(256u64).to_u8(),
+        ]
+        let u1: Uuid = Uuid.v1(ticks, cs, node)
+        let u6: Uuid = Uuid.v6(ticks, cs, node)
+        assert u1.timestamp_gregorian() == .Some(ticks)
+        assert u6.timestamp_gregorian() == .Some(ticks)
+        assert u1.clock_seq() == .Some(cs)
+        assert u6.clock_seq() == .Some(cs)
+        assert u1.node_id() == .Some(node)
+        assert u6.node_id() == .Some(node)
+        assert u1.v1_to_v6() == .Some(u6)
+        assert u6.v6_to_v1() == .Some(u1)
+
+        let ms: u64 = draw_u64(mut t) & 0xffff_ffff_ffffu64
+        let ra: u16 = (t.pick(4096u64)).to_u16()
+        let rb: u64 = draw_u64(mut t) & 0x3fff_ffff_ffff_ffffu64
+        let u7: Uuid = Uuid.v7(ms, ra, rb)
+        assert u7.version() == .Some(.SortRand)
+        assert u7.variant() == .RFC4122
+        assert u7.timestamp_ms() == .Some(ms)
+    }
+}
+
+test "property: arbitrary Ulid roundtrips Crockford Base32, bytes, UUID, and preserves Ord" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let a: Ulid = Ulid.from_u128_pair(draw_u64(mut t), draw_u64(mut t))
+        let b: Ulid = Ulid.from_u128_pair(draw_u64(mut t), draw_u64(mut t))
+        let sa: str = a.to_str()
+        let sb: str = b.to_str()
+        assert sa.len() == ULID_LEN
+        assert Ulid.from_str(sa)? == a
+        assert Ulid.from_str_strict(sa)? == a
+        assert Ulid.from_bytes(a.to_bytes()) == a
+        assert Ulid.from_uuid(a.to_uuid()) == a
+
+        let ord_u: Ordering = std.Ord.cmp(a, b)
+        let ord_s: Ordering = std.Ord.cmp(sa, sb)
+        assert ord_u is Ordering.Less && ord_s is Ordering.Less
+            || ord_u is Ordering.Equal && ord_s is Ordering.Equal
+            || ord_u is Ordering.Greater && ord_s is Ordering.Greater
+    }
+}
+
+test "property: arbitrary Ksuid roundtrips Base62, bytes, and preserves Ord" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let a: Ksuid = Ksuid {
+            ts: t.pick(0x1_0000_0000u64).to_u32(),
+            payload_hi: draw_u64(mut t),
+            payload_lo: draw_u64(mut t),
+        }
+        let b: Ksuid = Ksuid {
+            ts: t.pick(0x1_0000_0000u64).to_u32(),
+            payload_hi: draw_u64(mut t),
+            payload_lo: draw_u64(mut t),
+        }
+        let sa: str = a.to_str()
+        let sb: str = b.to_str()
+        assert sa.len() == KSUID_STR_LEN
+        assert Ksuid.from_str(sa)? == a
+        assert Ksuid.from_bytes(a.to_bytes()) == a
+
+        let ord_k: Ordering = std.Ord.cmp(a, b)
+        let ord_s: Ordering = std.Ord.cmp(sa, sb)
+        assert ord_k is Ordering.Less && ord_s is Ordering.Less
+            || ord_k is Ordering.Equal && ord_s is Ordering.Equal
+            || ord_k is Ordering.Greater && ord_s is Ordering.Greater
+    }
+}
+
+test "property: Snowflake compose/extract and decimal string roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cfg: SnowflakeConfig = SnowflakeConfig.twitter()
+    for _ in 0u64..16u64 {
+        let delta: u64 = draw_u64(mut t) & cfg.max_timestamp_delta()
+        let worker: u64 = t.pick(1024u64)
+        let seq: u64 = t.pick(4096u64)
+        let id: Snowflake = Snowflake.compose(cfg, cfg.epoch_ms() + delta, worker, seq)?
+        assert id.extract_timestamp_ms(cfg) == cfg.epoch_ms() + delta
+        assert id.extract_worker_id(cfg) == worker
+        assert id.extract_sequence(cfg) == seq
+        assert Snowflake.from_str(id.to_str())? == id
+    }
+}
+
+test "property: nanoid_from_bytes never traps and emits only alphabet symbols" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: str = NANOID_ALPHABET_URL_SAFE
+    for _ in 0u64..16u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 40u64)
+        let len: u64 = t.pick(32u64)
+        let r: Result<str, NanoIdError> = try nanoid_from_bytes(alpha, len, raw.view_of())
+        if raw.len() >= len {
+            assert r.is_ok()
+            if r is .Ok(res) {
+                assert res.len() == len
+                let rb: [u8] = res
+                for i in 0u64..rb.len {
+                    let c: u8 = rb[i]
+                    let ok: bool = (c >= 48u8 && c <= 57u8)
+                        || (c >= 65u8 && c <= 90u8)
+                        || (c >= 97u8 && c <= 122u8)
+                        || c == 45u8
+                        || c == 95u8
+                    assert ok
+                }
+            }
+        } else {
+            assert r is .Err(.NotEnoughBytes { .. })
+        }
+    }
+}

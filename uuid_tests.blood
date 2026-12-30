@@ -1,0 +1,421 @@
+/// Comprehensive RFC 9562 & `uuid-rs` conformance test suite for `Uuid` and `UuidGenerator`.
+namespace uuid_ulid
+
+// --- Official RFC 9562 Appendix A & B Test Vectors ---
+
+test "RFC 9562 Appendix A.1: UUIDv1 exact vector and field extraction" {
+    let ticks: u64 = 0x01ec_9414_c232_ab00u64
+    assert unix_to_gregorian_ticks(1_645_557_742u64, 0u32) == ticks
+    let node: [u8; 6] = [0x9eu8, 0x6bu8, 0xdeu8, 0xceu8, 0xd8u8, 0x46u8]
+    let u: Uuid = Uuid.v1(ticks, 0x33c8u16, node)
+    assert u.to_hyphenated() == "c232ab00-9414-11ec-b3c8-9e6bdeced846"
+    assert u.version() == .Some(.Mac)
+    assert u.version_num() == 1u8
+    assert UuidVersion.Mac.to_u8() == 1u8
+    assert u.variant() == .RFC4122
+    assert u.timestamp_gregorian() == .Some(ticks)
+    assert u.timestamp_ms() == .None
+    assert u.clock_seq() == .Some(0x33c8u16)
+    assert u.node_id() == .Some(node)
+    let (secs, nanos) = gregorian_ticks_to_unix(ticks)
+    assert secs == 1_645_557_742u64
+    assert nanos == 0u32
+    assert Uuid.v1_from_unix(1_645_557_742u64, 0u32, 0x33c8u16, node) == u
+}
+
+test "RFC 9562 Appendix A.2: UUIDv3 exact vector (NAMESPACE_DNS + www.example.com)" {
+    let u: Uuid = Uuid.v3_str(NAMESPACE_DNS, "www.example.com")
+    assert u.to_hyphenated() == "5df41881-3aed-3515-88a7-2f4a814cf09e"
+    assert u.version() == .Some(.Md5)
+    assert u.version_num() == 3u8
+    assert UuidVersion.Md5.to_u8() == 3u8
+    assert u.variant() == .RFC4122
+}
+
+test "RFC 9562 Appendix A.3: UUIDv4 exact vector" {
+    let raw: [u8; 16] = [
+        0x91u8, 0x91u8, 0x08u8, 0xf7u8,
+        0x52u8, 0xd1u8, 0x43u8, 0x20u8,
+        0x9bu8, 0xacu8, 0xf8u8, 0x47u8,
+        0xdbu8, 0x41u8, 0x48u8, 0xa8u8,
+    ]
+    let u: Uuid = Uuid.v4_from_bytes(raw)
+    assert u.to_hyphenated() == "919108f7-52d1-4320-9bac-f847db4148a8"
+    assert u.version() == .Some(.Random)
+    assert UuidVersion.Random.to_u8() == 4u8
+    assert u.variant() == .RFC4122
+
+    let masked: Uuid = Uuid.v4_from_u128(0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64)
+    assert masked.to_hyphenated() == "ffffffff-ffff-4fff-bfff-ffffffffffff"
+    assert masked.version() == .Some(.Random)
+    assert masked.variant() == .RFC4122
+}
+
+test "RFC 9562 Appendix A.4: UUIDv5 exact vector (NAMESPACE_DNS + www.example.com)" {
+    let u: Uuid = Uuid.v5_str(NAMESPACE_DNS, "www.example.com")
+    assert u.to_hyphenated() == "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+    assert u.version() == .Some(.Sha1)
+    assert u.version_num() == 5u8
+    assert UuidVersion.Sha1.to_u8() == 5u8
+    assert u.variant() == .RFC4122
+}
+
+test "RFC 9562 Appendix A.5: UUIDv6 exact vector and v1<->v6 conversion" {
+    let ticks: u64 = 0x01ec_9414_c232_ab00u64
+    let node: [u8; 6] = [0x9eu8, 0x6bu8, 0xdeu8, 0xceu8, 0xd8u8, 0x46u8]
+    let u6: Uuid = Uuid.v6(ticks, 0x33c8u16, node)
+    assert u6.to_hyphenated() == "1ec9414c-232a-6b00-b3c8-9e6bdeced846"
+    assert u6.version() == .Some(.SortMac)
+    assert u6.version_num() == 6u8
+    assert UuidVersion.SortMac.to_u8() == 6u8
+    assert u6.variant() == .RFC4122
+    assert u6.timestamp_gregorian() == .Some(ticks)
+    assert u6.clock_seq() == .Some(0x33c8u16)
+    assert u6.node_id() == .Some(node)
+
+    let u1: Uuid = Uuid.v1(ticks, 0x33c8u16, node)
+    assert u1.v1_to_v6() == .Some(u6)
+    assert u6.v6_to_v1() == .Some(u1)
+    assert u6.v1_to_v6() == .None
+    assert u1.v6_to_v1() == .None
+}
+
+test "RFC 9562 Appendix A.6: UUIDv7 exact vector and v7_from_bytes" {
+    let unix_ms: u64 = 0x017f_22e2_79b0u64
+    assert unix_ms == 1_645_557_742_000u64
+    let u: Uuid = Uuid.v7(unix_ms, 0x0cc3u16, 0x18c4_dc0c_0c07_398fu64)
+    assert u.to_hyphenated() == "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    assert u.version() == .Some(.SortRand)
+    assert u.version_num() == 7u8
+    assert UuidVersion.SortRand.to_u8() == 7u8
+    assert u.variant() == .RFC4122
+    assert u.timestamp_ms() == .Some(unix_ms)
+    assert u.timestamp_gregorian() == .None
+
+    let rand10: [u8; 10] = [0xfcu8, 0xc3u8, 0xd8u8, 0xc4u8, 0xdcu8, 0x0cu8, 0x0cu8, 0x07u8, 0x39u8, 0x8fu8]
+    let u_bytes: Uuid = Uuid.v7_from_bytes(unix_ms, rand10)
+    assert u_bytes == u
+}
+
+test "RFC 9562 Appendix B.1 & B.2: UUIDv8 custom and SHA-256 vectors" {
+    let raw_b1: [u8; 16] = [
+        0x32u8, 0x0cu8, 0x3du8, 0x4du8,
+        0xccu8, 0x00u8, 0x07u8, 0x5bu8,
+        0x0eu8, 0xc9u8, 0x32u8, 0xd5u8,
+        0xf6u8, 0x91u8, 0x81u8, 0xc0u8,
+    ]
+    let u_b1: Uuid = Uuid.v8(raw_b1)
+    assert u_b1.to_hyphenated() == "320c3d4d-cc00-875b-8ec9-32d5f69181c0"
+    assert u_b1.version() == .Some(.Custom)
+    assert u_b1.version_num() == 8u8
+    assert UuidVersion.Custom.to_u8() == 8u8
+    assert u_b1.variant() == .RFC4122
+
+    let buf: [u8; 16] = [
+        0x0fu8, 0x0eu8, 0x0du8, 0x0cu8, 0x0bu8, 0x0au8, 0x09u8, 0x08u8,
+        0x07u8, 0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8, 0x00u8,
+    ]
+    assert Uuid.v8(buf).to_hyphenated() == "0f0e0d0c-0b0a-8908-8706-050403020100"
+
+    let name: [u8] = "www.example.com"
+    let u_b2: Uuid = Uuid.v8_sha256(NAMESPACE_DNS, name)
+    assert u_b2.to_hyphenated() == "5c146b14-3c52-8afd-938a-375d0df1fbf6"
+    assert u_b2.version() == .Some(.Custom)
+    assert u_b2.variant() == .RFC4122
+}
+
+// --- Upstream uuid-rs v1, v3, v5, v6 Reference Fixtures ---
+
+test "uuid-rs v1 and v6 reference vectors" {
+    let node: [u8; 6] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    let v1_a: Uuid = Uuid.v1_from_unix(1_496_854_535u64, 812_946_000u32, 0u16, node)
+    assert v1_a.to_hyphenated() == "20616934-4ba2-11e7-8000-010203040506"
+
+    let v1_b: Uuid = Uuid.v1_from_unix(1_497_624_119u64, 1234u32, 42u16, node)
+    assert v1_b.to_hyphenated() == "f3b4958c-52a1-11e7-802a-010203040506"
+
+    let v6_a: Uuid = Uuid.v6_from_unix(1_496_854_535u64, 812_946_000u32, 0u16, node)
+    assert v6_a.to_hyphenated() == "1e74ba22-0616-6934-8000-010203040506"
+
+    let v6_b: Uuid = Uuid.v6_from_unix(1_497_624_119u64, 1234u32, 42u16, node)
+    assert v6_b.to_hyphenated() == "1e752a1f-3b49-658c-802a-010203040506"
+
+    assert v6_a < v6_b
+}
+
+test "uuid-rs v3 complete 16-vector fixture across all 4 RFC namespaces" {
+    assert Uuid.v3_str(NAMESPACE_DNS, "example.org").to_hyphenated() == "04738bdf-b25a-3829-a801-b21a1d25095b"
+    assert Uuid.v3_str(NAMESPACE_DNS, "rust-lang.org").to_hyphenated() == "c6db027c-615c-3b4d-959e-1a917747ca5a"
+    assert Uuid.v3_str(NAMESPACE_DNS, "42").to_hyphenated() == "5aab6e0c-b7d3-379c-92e3-2bfbb5572511"
+    assert Uuid.v3_str(NAMESPACE_DNS, "lorem ipsum").to_hyphenated() == "4f8772e9-b59c-3cc9-91a9-5c823df27281"
+
+    assert Uuid.v3_str(NAMESPACE_URL, "example.org").to_hyphenated() == "39682ca1-9168-3da2-a1bb-f4dbcde99bf9"
+    assert Uuid.v3_str(NAMESPACE_URL, "rust-lang.org").to_hyphenated() == "7ed45aaf-e75b-3130-8e33-ee4d9253b19f"
+    assert Uuid.v3_str(NAMESPACE_URL, "42").to_hyphenated() == "08998a0c-fcf4-34a9-b444-f2bfc15731dc"
+    assert Uuid.v3_str(NAMESPACE_URL, "lorem ipsum").to_hyphenated() == "e55ad2e6-fb89-34e8-b012-c5dde3cd67f0"
+
+    assert Uuid.v3_str(NAMESPACE_OID, "example.org").to_hyphenated() == "f14eec63-2812-3110-ad06-1625e5a4a5b2"
+    assert Uuid.v3_str(NAMESPACE_OID, "rust-lang.org").to_hyphenated() == "6506a0ec-4d79-3e18-8c2b-f2b6b34f2b6d"
+    assert Uuid.v3_str(NAMESPACE_OID, "42").to_hyphenated() == "ce6925a5-2cd7-327b-ab1c-4b375ac044e4"
+    assert Uuid.v3_str(NAMESPACE_OID, "lorem ipsum").to_hyphenated() == "5dd8654f-76ba-3d47-bc2e-4d6d3a78cb09"
+
+    assert Uuid.v3_str(NAMESPACE_X500, "example.org").to_hyphenated() == "64606f3f-bd63-363e-b946-fca13611b6f7"
+    assert Uuid.v3_str(NAMESPACE_X500, "rust-lang.org").to_hyphenated() == "bcee7a9c-52f1-30c6-a3cc-8c72ba634990"
+    assert Uuid.v3_str(NAMESPACE_X500, "42").to_hyphenated() == "c1073fa2-d4a6-3104-b21d-7a6bdcf39a23"
+    assert Uuid.v3_str(NAMESPACE_X500, "lorem ipsum").to_hyphenated() == "02f09a3f-1624-3b1d-8409-44eff7708208"
+
+    let long_name: str = "https://example.org/very/long/path/that/exceeds/forty/eight/bytes/easily"
+    let v3_long: Uuid = Uuid.v3_str(NAMESPACE_URL, long_name)
+    assert v3_long.version() == .Some(.Md5)
+    assert v3_long.variant() == .RFC4122
+    assert Uuid.v3_str(NAMESPACE_URL, long_name) == v3_long
+}
+
+test "uuid-rs v5 complete 16-vector fixture across all 4 RFC namespaces" {
+    assert Uuid.v5_str(NAMESPACE_DNS, "example.org").to_hyphenated() == "aad03681-8b63-5304-89e0-8ca8f49461b5"
+    assert Uuid.v5_str(NAMESPACE_DNS, "rust-lang.org").to_hyphenated() == "c66bbb60-d62e-5f17-a399-3a0bd237c503"
+    assert Uuid.v5_str(NAMESPACE_DNS, "42").to_hyphenated() == "7c411b5e-9d3f-50b5-9c28-62096e41c4ed"
+    assert Uuid.v5_str(NAMESPACE_DNS, "lorem ipsum").to_hyphenated() == "97886a05-8a68-5743-ad55-56ab2d61cf7b"
+
+    assert Uuid.v5_str(NAMESPACE_URL, "example.org").to_hyphenated() == "54a35416-963c-5dd6-a1e2-5ab7bb5bafc7"
+    assert Uuid.v5_str(NAMESPACE_URL, "rust-lang.org").to_hyphenated() == "c48d927f-4122-5413-968c-598b1780e749"
+    assert Uuid.v5_str(NAMESPACE_URL, "42").to_hyphenated() == "5c2b23de-4bad-58ee-a4b3-f22f3b9cfd7d"
+    assert Uuid.v5_str(NAMESPACE_URL, "lorem ipsum").to_hyphenated() == "15c67689-4b85-5253-86b4-49fbb138569f"
+
+    assert Uuid.v5_str(NAMESPACE_OID, "example.org").to_hyphenated() == "34784df9-b065-5094-92c7-00bb3da97a30"
+    assert Uuid.v5_str(NAMESPACE_OID, "rust-lang.org").to_hyphenated() == "8ef61ecb-977a-5844-ab0f-c25ef9b8d5d6"
+    assert Uuid.v5_str(NAMESPACE_OID, "42").to_hyphenated() == "ba293c61-ad33-57b9-9671-f3319f57d789"
+    assert Uuid.v5_str(NAMESPACE_OID, "lorem ipsum").to_hyphenated() == "6485290d-f79e-5380-9e64-cb4312c7b4a6"
+
+    assert Uuid.v5_str(NAMESPACE_X500, "example.org").to_hyphenated() == "e3635e86-f82b-5bbc-a54a-da97923e5c76"
+    assert Uuid.v5_str(NAMESPACE_X500, "rust-lang.org").to_hyphenated() == "26c9c3e9-49b7-56da-8b9f-a0fb916a71a3"
+    assert Uuid.v5_str(NAMESPACE_X500, "42").to_hyphenated() == "e4b88014-47c6-5fe0-a195-13710e5f6e27"
+    assert Uuid.v5_str(NAMESPACE_X500, "lorem ipsum").to_hyphenated() == "b11f79a5-1e6d-57ce-a4b5-ba8531ea03d0"
+}
+
+// --- Nil, Max, Variants, Versions, Microsoft GUID Mixed-Endian ---
+
+test "Uuid nil, max, variants, versions, and Microsoft GUID mixed-endian" {
+    let nil: Uuid = Uuid.nil()
+    let max: Uuid = Uuid.max()
+    assert nil.is_nil() && !nil.is_max()
+    assert max.is_max() && !max.is_nil()
+    assert nil.to_hyphenated() == "00000000-0000-0000-0000-000000000000"
+    assert max.to_hyphenated() == "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    assert nil.version() == .Some(.Nil)
+    assert max.version() == .Some(.Max)
+    assert UuidVersion.Nil.to_u8() == 0u8
+    assert UuidVersion.Dce.to_u8() == 2u8
+    assert UuidVersion.Max.to_u8() == 15u8
+    assert nil.variant() == .NCS
+    assert max.variant() == .Future
+    let def: Uuid = std.Default.default()
+    assert def == nil
+
+    assert Uuid.from_u64_pair(0u64, 0x7fff_ffff_ffff_ffffu64).variant() == .NCS
+    assert Uuid.from_u64_pair(0u64, 0x8000_0000_0000_0000u64).variant() == .RFC4122
+    assert Uuid.from_u64_pair(0u64, 0xbfff_ffff_ffff_ffffu64).variant() == .RFC4122
+    assert Uuid.from_u64_pair(0u64, 0xc000_0000_0000_0000u64).variant() == .Microsoft
+    assert Uuid.from_u64_pair(0u64, 0xdfff_ffff_ffff_ffffu64).variant() == .Microsoft
+    assert Uuid.from_u64_pair(0u64, 0xe000_0000_0000_0000u64).variant() == .Future
+
+    assert Uuid.from_u64_pair(0x0000_0000_0000_0001u64, 0u64).version() == .None
+    assert Uuid.from_u64_pair(0x0000_0000_0000_9000u64, 0x8000_0000_0000_0000u64).version() == .None
+    assert Uuid.from_u64_pair(0x0000_0000_0000_f000u64, 0x8000_0000_0000_0000u64).version() == .None
+    assert Uuid.from_u64_pair(0x0000_0000_0000_2000u64, 0x8000_0000_0000_0000u64).version() == .Some(.Dce)
+
+    let raw: [u8; 16] = [
+        0xa1u8, 0xa2u8, 0xa3u8, 0xa4u8,
+        0xb1u8, 0xb2u8,
+        0xc1u8, 0xc2u8,
+        0xd1u8, 0xd2u8, 0xd3u8, 0xd4u8, 0xd5u8, 0xd6u8, 0xd7u8, 0xd8u8,
+    ]
+    let u_le: Uuid = Uuid.from_bytes_le(raw)
+    assert u_le.to_hyphenated() == "a4a3a2a1-b2b1-c2c1-d1d2-d3d4d5d6d7d8"
+    assert u_le.to_bytes_le() == raw
+    let u_be: Uuid = Uuid.from_bytes(raw)
+    assert u_be.to_hyphenated() == "a1a2a3a4-b1b2-c1c2-d1d2-d3d4d5d6d7d8"
+    let (d1, d2, d3, d4) = u_be.to_fields_le()
+    assert d1 == 0xa4a3a2a1u32
+    assert d2 == 0xb2b1u16
+    assert d3 == 0xc2c1u16
+    assert Uuid.from_fields_le(d1, d2, d3, d4) == u_be
+    assert Uuid.from_slice_le(raw)? == u_le
+}
+
+// --- Parsing & Formatting Edge Cases ---
+
+test "Uuid parsing all formats and formatting all representations" {
+    let expected: Uuid = Uuid.parse("67e55044-10b1-426f-9247-bb680e5fe0c8")?
+    assert Uuid.from_str("67e55044-10b1-426f-9247-bb680e5fe0c8")? == expected
+    assert Uuid.parse("67e5504410b1426f9247bb680e5fe0c8")? == expected
+    assert Uuid.parse("67E55044-10B1-426F-9247-BB680E5FE0C8")? == expected
+    assert Uuid.parse("{67e55044-10b1-426f-9247-bb680e5fe0c8}")? == expected
+    assert Uuid.parse("{67E55044-10B1-426F-9247-BB680e5fe0c8}")? == expected
+    assert Uuid.parse("urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8")? == expected
+    assert Uuid.parse("URN:UUID:67e55044-10b1-426f-9247-bb680e5fe0c8")? == expected
+    assert Uuid.parse("Urn:Uuid:67e55044-10b1-426f-9247-bb680e5fe0c8")? == expected
+
+    assert Uuid.parse_hyphenated("67e55044-10b1-426f-9247-bb680e5fe0c8")? == expected
+    assert Uuid.parse_simple("67e5504410b1426f9247bb680e5fe0c8")? == expected
+    assert Uuid.parse_braced("{67e55044-10b1-426f-9247-bb680e5fe0c8}")? == expected
+    assert Uuid.parse_urn("urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8")? == expected
+
+    assert expected.to_hyphenated() == "67e55044-10b1-426f-9247-bb680e5fe0c8"
+    assert expected.to_hyphenated_upper() == "67E55044-10B1-426F-9247-BB680E5FE0C8"
+    assert expected.to_simple() == "67e5504410b1426f9247bb680e5fe0c8"
+    assert expected.to_simple_upper() == "67E5504410B1426F9247BB680E5FE0C8"
+    assert expected.to_braced() == "{67e55044-10b1-426f-9247-bb680e5fe0c8}"
+    assert expected.to_braced_upper() == "{67E55044-10B1-426F-9247-BB680E5FE0C8}"
+    assert expected.to_urn() == "urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8"
+    assert expected.to_urn_upper() == "urn:uuid:67E55044-10B1-426F-9247-BB680E5FE0C8"
+    assert "${expected}" == "67e55044-10b1-426f-9247-bb680e5fe0c8"
+
+    let b: std.text.Builder = std.text.Builder.with_capacity(160u64)
+    b.push_str("id=")
+    expected.write_hyphenated(mut b)
+    b.push_str("|")
+    expected.write_hyphenated_upper(mut b)
+    b.push_str("|")
+    expected.write_simple(mut b)
+    b.push_str("|")
+    expected.write_braced(mut b)
+    b.push_str("|")
+    expected.write_urn(mut b)
+    assert b.finish() == "id=67e55044-10b1-426f-9247-bb680e5fe0c8|67E55044-10B1-426F-9247-BB680E5FE0C8|67e5504410b1426f9247bb680e5fe0c8|{67e55044-10b1-426f-9247-bb680e5fe0c8}|urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8"
+}
+
+test "Uuid parser rejects every invalid uuid-rs edge case" {
+    let invalid_inputs: Vec<str> = [
+        "",
+        "{}",
+        "!",
+        "F9168C5E-CEB2-4faa-B6BF-329BF39FA1E45",
+        "F9168C5E-CEB2-4faa-BBF-329BF39FA1E4",
+        "F9168C5E-CEB2-4faa-BGBF-329BF39FA1E4",
+        "F9168C5E-CEB2F4faaFB6BFF329BF39FA1E4",
+        "F9168C5E-CEB2-4faaFB6BFF329BF39FA1E4",
+        "F9168C5E-CEB2-4faa-B6BFF329BF39FA1E4",
+        "F9168C5E-CEB2-4faa",
+        "F9168C5E-CEB2-4faaXB6BFF329BF39FA1E4",
+        "{F9168C5E-CEB2-4faa9B6BFF329BF39FA1E41",
+        "{F9168C5E-CEB2-4faa9B6BFF329BF39FA1E41}",
+        "F9168C5E-CEB-24fa-eB6BFF32-BF39FA1E4",
+        "01020304-1112-2122-3132-41424344",
+        "67e5504410b1426f9247bb680e5fe0c",
+        "67e5504410b1426f9247bb680e5fe0c88",
+        "67e5504410b1426f9247bb680e5fe0cg",
+        "67e5504410b1426%9247bb680e5fe0c8",
+        "231231212212423424324323477343246663",
+        "{00000000000000000000000000000000}",
+        "urn:uuid:00000000000000000000000000000000",
+        "67e550X410b1426f9247bb680e5fe0cd",
+        "67e550-4105b1426f9247bb680e5fe0c",
+        "F9168C5E-CEB2-4faa-B6BF1-02BF39FA1E4",
+        "urn:uuid:urae0c8",
+        "urn:uuid:67c78167,01a0-426f-9247-fd561c4ef1f5",
+        "foo:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8",
+        "[67e55044-10b1-426f-9247-bb680e5fe0c8]",
+        "67e55044-10b1-426f-9247-bb680e5\0e0c8",
+    ]
+    for s in invalid_inputs {
+        let r: Result<Uuid, ParseError> = try Uuid.parse(s)
+        assert r.is_err()
+    }
+    assert (try Uuid.parse_hyphenated("550e8400e29b41d4a716446655440000")).is_err()
+    assert (try Uuid.parse_simple("550e8400-e29b-41d4-a716-446655440000")).is_err()
+    assert (try Uuid.parse_braced("550e8400-e29b-41d4-a716-446655440000")).is_err()
+    assert (try Uuid.parse_urn("550e8400-e29b-41d4-a716-446655440000")).is_err()
+    assert (try Uuid.parse("[67e55044-10b1-426f-9247-bb680e5fe0c8]")) is .Err(.InvalidBraces)
+    assert (try Uuid.parse("foo:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8")) is .Err(.InvalidPrefix)
+    assert (try Uuid.parse("231231212212423424324323477343246663")) is .Err(.InvalidHyphen { at: 8u64 })
+}
+
+// --- Ordering, Hashing, Monotonic v7, std.Uuid Interop, UuidGenerator ---
+
+test "Uuid Ord, Hash, Map/Set, std.Uuid interop, and next_v7 carry" {
+    let a: Uuid = Uuid.v7(1_700_000_000_000u64, 0u16, 1u64)
+    let b: Uuid = Uuid.v7(1_700_000_000_000u64, 0u16, 2u64)
+    let c: Uuid = Uuid.v7(1_700_000_000_001u64, 0u16, 0u64)
+    assert a < b && b < c
+    assert a.to_hyphenated() < b.to_hyphenated()
+    assert b.to_hyphenated() < c.to_hyphenated()
+
+    let edge_b: Uuid = Uuid.v7(1000u64, 0x000au16, 0x3fff_ffff_ffff_ffffu64)
+    let after_b: Uuid = edge_b.next_v7()
+    assert after_b == Uuid.v7(1000u64, 0x000bu16, 0u64)
+
+    let edge_a: Uuid = Uuid.v7(1000u64, 0x0fffu16, 0x3fff_ffff_ffff_ffffu64)
+    let after_a: Uuid = edge_a.next_v7()
+    assert after_a == Uuid.v7(1001u64, 0u16, 0u64)
+
+    let m: Map<Uuid, u64> = Map.new<Uuid, u64>()
+    m.insert(a, 10u64)
+    m.insert(b, 20u64)
+    assert m.get(a)? == 10u64
+    assert m.get(b)? == 20u64
+
+    let s_u: std.Uuid = a.to_std()
+    assert Uuid.from_std(s_u) == a
+}
+
+test "UuidGenerator determinism, v7 strict monotonicity, and v1/v6 sequence advance" {
+    let g1: UuidGenerator = UuidGenerator.seeded(42u64)
+    let g2: UuidGenerator = UuidGenerator.seeded(42u64)
+    let batch1: Vec<Uuid> = g1.next_v4_batch(16u64)
+    let batch2: Vec<Uuid> = g2.next_v4_batch(16u64)
+    assert batch1.len() == 16u64
+    for i in 0u64..16u64 {
+        assert batch1[i] == batch2[i]
+        assert batch1[i].version() == .Some(.Random)
+        assert batch1[i].variant() == .RFC4122
+    }
+
+    let prev: Uuid = g1.next_v7(1_700_000_000_000u64)
+    for _ in 0u64..32u64 {
+        let cur: Uuid = g1.next_v7(1_700_000_000_000u64)
+        assert prev < cur
+        assert cur.version() == .Some(.SortRand)
+        prev = cur
+    }
+    let rolled_back: Uuid = g1.next_v7(1_600_000_000_000u64)
+    assert prev < rolled_back
+
+    let node: [u8; 6] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8]
+    let x1: Uuid = g1.next_v6(0x01ec_9414_c232_ab00u64, node)
+    let x2: Uuid = g1.next_v6(0x01ec_9414_c232_ab00u64, node)
+    assert x1 != x2
+    assert x1.clock_seq() != x2.clock_seq()
+}
+
+test "Error diagnostic formatting covers every error variant" {
+    assert ParseError.InvalidLength { expected: 36u64, found: 3u64 }.format().contains("36")
+    assert ParseError.InvalidChar { byte: 71u8, at: 5u64 }.format().contains("71")
+    assert ParseError.InvalidHyphen { at: 8u64 }.format().contains("8")
+    assert ParseError.InvalidPrefix.format().contains("urn:uuid:")
+    assert ParseError.InvalidBraces.format().contains("{...}")
+    assert ParseError.Overflow.format().contains("overflow")
+    assert ClockError.ClockMovedBackwards { last_ms: 10u64, now_ms: 5u64 }.format().contains("backwards")
+    assert ClockError.TimestampOverflow { max_ms: 99u64, now_ms: 100u64 }.format().contains("99")
+    assert ClockError.SequenceOverflow.format().contains("sequence")
+    assert ClockError.InvalidConfig.format().contains("configuration")
+    assert NanoIdError.EmptyAlphabet.format().contains("empty")
+    assert NanoIdError.AlphabetTooLarge { len: 300u64 }.format().contains("300")
+    assert NanoIdError.NotEnoughBytes { needed: 10u64, provided: 4u64 }.format().contains("10")
+    assert UlidOverflow { timestamp_ms: 42u64, next_hi: 0u64, next_lo: 0u64 }.format().contains("42")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_uuid_hot_path() -> bool fails { ParseError } {
+    let raw: [u8] = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    let parsed: Uuid = Uuid.parse_ascii(raw)?
+    let encoded: [u8; 36] = parsed.encode_hyphenated()
+    let reparsed: Uuid = Uuid.parse_ascii(encoded)?
+    let v5: Uuid = Uuid.v5_str(NAMESPACE_DNS, "www.example.com")
+    let v3: Uuid = Uuid.v3_str(NAMESPACE_DNS, "www.example.com")
+    parsed == reparsed && v5.version_num() == 5u8 && v3.version_num() == 3u8
+}
+
+test "Uuid hot parse/encode/v3/v5 paths execute with zero heap allocations" {
+    assert zero_alloc_uuid_hot_path()?
+}

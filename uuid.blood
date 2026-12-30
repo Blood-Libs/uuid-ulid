@@ -1,0 +1,1020 @@
+/// RFC 9562 Universally Unique Identifiers (UUIDs): versions 1, 3, 4, 5, 6, 7, 8, nil, and max.
+/// Compact 16-byte `@derive(Copy)` value type with zero-capability explicit-entropy constructors,
+/// fast 256-byte LUT parsing, single-buffer formatting, Microsoft mixed-endian GUID conversion,
+/// and deterministic seeded batch/monotonic generation.
+namespace uuid_ulid
+
+/// 100-nanosecond ticks between the Gregorian UUID epoch (`1582-10-15T00:00:00Z`)
+/// and the Unix epoch (`1970-01-01T00:00:00Z`).
+pub const UUID_GREGORIAN_EPOCH_OFFSET: u64 = 0x01b2_1dd2_1381_4000u64
+
+/// RFC 9562 standard namespace for Domain Name System (DNS): `6ba7b810-9dad-11d1-80b4-00c04fd430c8`.
+pub const NAMESPACE_DNS: Uuid = Uuid { hi: 0x6ba7_b810_9dad_11d1u64, lo: 0x80b4_00c0_4fd4_30c8u64 }
+
+/// RFC 9562 standard namespace for Uniform Resource Locators (URL): `6ba7b811-9dad-11d1-80b4-00c04fd430c8`.
+pub const NAMESPACE_URL: Uuid = Uuid { hi: 0x6ba7_b811_9dad_11d1u64, lo: 0x80b4_00c0_4fd4_30c8u64 }
+
+/// RFC 9562 standard namespace for ISO Object Identifiers (OID): `6ba7b812-9dad-11d1-80b4-00c04fd430c8`.
+pub const NAMESPACE_OID: Uuid = Uuid { hi: 0x6ba7_b812_9dad_11d1u64, lo: 0x80b4_00c0_4fd4_30c8u64 }
+
+/// RFC 9562 standard namespace for X.500 Distinguished Names (DN): `6ba7b814-9dad-11d1-80b4-00c04fd430c8`.
+pub const NAMESPACE_X500: Uuid = Uuid { hi: 0x6ba7_b814_9dad_11d1u64, lo: 0x80b4_00c0_4fd4_30c8u64 }
+
+/// Recognized UUID versions defined by RFC 9562 §4.2.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum UuidVersion {
+    /// All-zero nil UUID (RFC 9562 §5.9).
+    Nil,
+    /// Version 1: Gregorian timestamp and node ID (RFC 9562 §5.1).
+    Mac,
+    /// Version 2: DCE Security (RFC 9562 §5.2).
+    Dce,
+    /// Version 3: MD5 name-based hash (RFC 9562 §5.3).
+    Md5,
+    /// Version 4: Random (RFC 9562 §5.4).
+    Random,
+    /// Version 5: SHA-1 name-based hash (RFC 9562 §5.5).
+    Sha1,
+    /// Version 6: Reordered Gregorian timestamp and node ID (RFC 9562 §5.6).
+    SortMac,
+    /// Version 7: Unix epoch millisecond timestamp and random (RFC 9562 §5.7).
+    SortRand,
+    /// Version 8: Custom vendor/application layout (RFC 9562 §5.8).
+    Custom,
+    /// All-ones max UUID (RFC 9562 §5.10).
+    Max,
+}
+
+/// Numeric version code (`0..=8`, or `15` for `Max`).
+@inline
+pub fn UuidVersion.to_u8(v: UuidVersion) -> u8 {
+    match v {
+        .Nil => 0u8,
+        .Mac => 1u8,
+        .Dce => 2u8,
+        .Md5 => 3u8,
+        .Random => 4u8,
+        .Sha1 => 5u8,
+        .SortMac => 6u8,
+        .SortRand => 7u8,
+        .Custom => 8u8,
+        .Max => 15u8,
+    }
+}
+
+/// UUID variant layout defined by RFC 9562 §4.1.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum UuidVariant {
+    /// Reserved for NCS backward compatibility (includes the Nil UUID).
+    NCS,
+    /// Standard RFC 4122 / RFC 9562 layout (`10xx`).
+    RFC4122,
+    /// Reserved for Microsoft COM/DCOM backward compatibility (`110x`).
+    Microsoft,
+    /// Reserved for future definition (`111x`, includes the Max UUID).
+    Future,
+}
+
+/// A 128-bit RFC 9562 UUID stored in big-endian `(hi, lo)` word order so derived
+/// `std.Ord` matches both big-endian byte order and canonical hyphenated text order.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Uuid {
+    /// High 64 bits (bytes `0..8` in big-endian order).
+    pub hi: u64,
+    /// Low 64 bits (bytes `8..16` in big-endian order).
+    pub lo: u64,
+}
+
+impl std.Default for Uuid {
+    @inline
+    fn default() -> Self {
+        Uuid.nil()
+    }
+}
+
+impl std.Show for Uuid {
+    @inline
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_hyphenated())
+    }
+}
+
+// --- Core constructors & raw representations ---
+
+/// The all-zero Nil UUID (`00000000-0000-0000-0000-000000000000`, RFC 9562 §5.9).
+@inline
+pub fn Uuid.nil() -> Uuid {
+    Uuid { hi: 0u64, lo: 0u64 }
+}
+
+/// The all-ones Max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`, RFC 9562 §5.10).
+@inline
+pub fn Uuid.max() -> Uuid {
+    Uuid { hi: std.u64.MAX, lo: std.u64.MAX }
+}
+
+/// Construct a UUID directly from high and low 64-bit big-endian words.
+@inline
+pub fn Uuid.from_u64_pair(hi: u64, lo: u64) -> Uuid {
+    Uuid { hi, lo }
+}
+
+/// Return the `(hi, lo)` 64-bit big-endian words of `u`.
+@inline
+pub fn Uuid.to_u64_pair(u: Uuid) -> (u64, u64) {
+    (u.hi, u.lo)
+}
+
+/// Construct a UUID from 16 big-endian bytes.
+@inline
+pub fn Uuid.from_bytes(bytes: [u8; 16]) -> Uuid {
+    Uuid {
+        hi: load_u64_be(bytes, 0u64),
+        lo: load_u64_be(bytes, 8u64),
+    }
+}
+
+/// Return the 16 big-endian bytes of `u`.
+@inline
+pub fn Uuid.to_bytes(u: Uuid) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    store_u64_be(mut out, 0u64, u.hi)
+    store_u64_be(mut out, 8u64, u.lo)
+    out
+}
+
+/// Construct a UUID from a 16-byte big-endian slice.
+@inline
+pub fn Uuid.from_slice(bytes: [u8]) -> Uuid fails { ParseError } {
+    if bytes.len != 16u64 {
+        fail ParseError.InvalidLength { expected: 16u64, found: bytes.len }
+    }
+    Uuid {
+        hi: load_u64_be(bytes, 0u64),
+        lo: load_u64_be(bytes, 8u64),
+    }
+}
+
+/// Construct a UUID from 16 bytes in Microsoft mixed-endian GUID layout
+/// (reversing the first 4-byte, 2-byte, and 2-byte fields; leaving the final 8 bytes intact).
+@inline
+pub fn Uuid.from_bytes_le(b: [u8; 16]) -> Uuid {
+    Uuid.from_bytes([
+        b[3], b[2], b[1], b[0],
+        b[5], b[4],
+        b[7], b[6],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ])
+}
+
+/// Return the 16 bytes of `u` in Microsoft mixed-endian GUID layout.
+@inline
+pub fn Uuid.to_bytes_le(u: Uuid) -> [u8; 16] {
+    let b: [u8; 16] = u.to_bytes()
+    [
+        b[3], b[2], b[1], b[0],
+        b[5], b[4],
+        b[7], b[6],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ]
+}
+
+/// Construct a UUID from a 16-byte slice in Microsoft mixed-endian GUID layout.
+@inline
+pub fn Uuid.from_slice_le(bytes: [u8]) -> Uuid fails { ParseError } {
+    if bytes.len != 16u64 {
+        fail ParseError.InvalidLength { expected: 16u64, found: bytes.len }
+    }
+    Uuid.from_bytes([
+        bytes[3], bytes[2], bytes[1], bytes[0],
+        bytes[5], bytes[4],
+        bytes[7], bytes[6],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ])
+}
+
+/// Construct a UUID from big-endian fields `(d1, d2, d3, d4)`.
+@inline
+pub fn Uuid.from_fields(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Uuid {
+    let hi: u64 = (d1.to_u64() << 32u64) | (d2.to_u64() << 16u64) | d3.to_u64()
+    let lo: u64 = load_u64_be(d4, 0u64)
+    Uuid { hi, lo }
+}
+
+/// Extract the big-endian fields `(d1, d2, d3, d4)` of `u`.
+@inline
+pub fn Uuid.to_fields(u: Uuid) -> (u32, u16, u16, [u8; 8]) {
+    let d1: u32 = ((u.hi >> 32u64) & 0xffff_ffffu64).to_u32()
+    let d2: u16 = ((u.hi >> 16u64) & 0xffffu64).to_u16()
+    let d3: u16 = (u.hi & 0xffffu64).to_u16()
+    let d4: [u8; 8] = [0u8; 8]
+    store_u64_be(mut d4, 0u64, u.lo)
+    (d1, d2, d3, d4)
+}
+
+/// Construct a UUID from little-endian fields `(d1, d2, d3, d4)` (Microsoft GUID convention).
+@inline
+pub fn Uuid.from_fields_le(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Uuid {
+    Uuid.from_fields(d1.swap_bytes(), d2.swap_bytes(), d3.swap_bytes(), d4)
+}
+
+/// Extract the little-endian fields `(d1, d2, d3, d4)` of `u` (Microsoft GUID convention).
+@inline
+pub fn Uuid.to_fields_le(u: Uuid) -> (u32, u16, u16, [u8; 8]) {
+    let (d1, d2, d3, d4) = u.to_fields()
+    (d1.swap_bytes(), d2.swap_bytes(), d3.swap_bytes(), d4)
+}
+
+/// Convert from `std.Uuid` losslessly.
+@inline
+pub fn Uuid.from_std(u: std.Uuid) -> Uuid {
+    Uuid { hi: u.hi, lo: u.lo }
+}
+
+/// Convert into `std.Uuid` losslessly.
+@inline
+pub fn Uuid.to_std(u: Uuid) -> std.Uuid {
+    std.Uuid { hi: u.hi, lo: u.lo }
+}
+
+// --- Timestamp conversion helpers (Gregorian 100ns <-> Unix) ---
+
+/// Convert Unix `(seconds, subsec_nanos)` to 60-bit RFC 9562 Gregorian 100-nanosecond ticks.
+@inline
+@overflow(wrap)
+pub fn unix_to_gregorian_ticks(seconds: u64, subsec_nanos: u32) -> u64 {
+    (UUID_GREGORIAN_EPOCH_OFFSET + seconds * 10_000_000u64 + (subsec_nanos / 100u32).to_u64())
+        & 0x0fff_ffff_ffff_ffffu64
+}
+
+/// Convert 60-bit RFC 9562 Gregorian 100-nanosecond ticks back to Unix `(seconds, subsec_nanos)`.
+@inline
+@overflow(wrap)
+pub fn gregorian_ticks_to_unix(ticks: u64) -> (u64, u32) {
+    let diff: u64 = ticks - UUID_GREGORIAN_EPOCH_OFFSET
+    let secs: u64 = diff / 10_000_000u64
+    let sub_ticks: u64 = diff % 10_000_000u64
+    (secs, (sub_ticks * 100u64).to_u32())
+}
+
+// --- RFC 9562 Version Constructors (v1, v3, v4, v5, v6, v7, v8) ---
+
+/// Apply RFC 4122/9562 variant (`10`) and 4-bit version nibble `ver` onto `(hi, lo)`.
+@inline
+priv fn stamp_version_variant(hi: u64, lo: u64, ver: u64) -> Uuid {
+    Uuid {
+        hi: (hi & 0xffff_ffff_ffff_0fffu64) | ((ver & 0x0fu64) << 12u64),
+        lo: (lo & 0x3fff_ffff_ffff_ffffu64) | 0x8000_0000_0000_0000u64,
+    }
+}
+
+/// Pack a 6-byte node ID into the lower 48 bits of a `u64` (big-endian).
+@inline
+priv fn pack_node(node: [u8; 6]) -> u64 {
+    (node[0].to_u64() << 40u64)
+        | (node[1].to_u64() << 32u64)
+        | (node[2].to_u64() << 24u64)
+        | (node[3].to_u64() << 16u64)
+        | (node[4].to_u64() << 8u64)
+        | node[5].to_u64()
+}
+
+/// Build a Version 1 UUID from 60-bit Gregorian 100ns timestamp, 14-bit clock sequence, and 6-byte node ID (RFC 9562 §5.1).
+@inline
+pub fn Uuid.v1(ts_100ns: u64, clock_seq: u16, node: [u8; 6]) -> Uuid {
+    let time_low: u64 = ts_100ns & 0xffff_ffffu64
+    let time_mid: u64 = (ts_100ns >> 32u64) & 0xffffu64
+    let time_hi: u64 = (ts_100ns >> 48u64) & 0x0fffu64
+    let hi: u64 = (time_low << 32u64) | (time_mid << 16u64) | 0x1000u64 | time_hi
+    let lo: u64 = 0x8000_0000_0000_0000u64
+        | ((clock_seq.to_u64() & 0x3fffu64) << 48u64)
+        | pack_node(node)
+    Uuid { hi, lo }
+}
+
+/// Build a Version 1 UUID from Unix `(seconds, subsec_nanos)`, 14-bit clock sequence, and 6-byte node ID.
+@inline
+pub fn Uuid.v1_from_unix(seconds: u64, subsec_nanos: u32, clock_seq: u16, node: [u8; 6]) -> Uuid {
+    Uuid.v1(unix_to_gregorian_ticks(seconds, subsec_nanos), clock_seq, node)
+}
+
+/// Build a Version 3 name-based UUID using RFC 1321 MD5 over `namespace || name` (RFC 9562 §5.3).
+/// Uses a zero-heap stack path for names up to 48 bytes.
+pub fn Uuid.v3(namespace_id: Uuid, name: [u8]) -> Uuid {
+    let ns_bytes: [u8; 16] = namespace_id.to_bytes()
+    let digest: [u8; 16] = if name.len <= 48u64 {
+        let buf: [u8; 64] = [0u8; 64]
+        for i in 0u64..16u64 { buf[i] = ns_bytes[i] }
+        for i in 0u64..name.len { buf[16u64 + i] = name[i] }
+        std.crypto.md5(buf[0u64..16u64 + name.len])
+    } else {
+        let buf: Vec<u8> = Vec.with_capacity<u8>(16u64 + name.len)
+        for i in 0u64..16u64 { buf.push(ns_bytes[i]) }
+        for i in 0u64..name.len { buf.push(name[i]) }
+        std.crypto.md5(buf.view_of())
+    }
+    stamp_version_variant(load_u64_be(digest, 0u64), load_u64_be(digest, 8u64), 3u64)
+}
+
+/// Build a Version 3 name-based UUID from a UTF-8 `str` name.
+@inline
+pub fn Uuid.v3_str(namespace_id: Uuid, name: str) -> Uuid {
+    let raw: [u8] = name
+    Uuid.v3(namespace_id, raw)
+}
+
+/// Build a Version 4 random UUID from 16 caller-supplied random bytes (RFC 9562 §5.4).
+@inline
+pub fn Uuid.v4_from_bytes(bytes: [u8; 16]) -> Uuid {
+    stamp_version_variant(load_u64_be(bytes, 0u64), load_u64_be(bytes, 8u64), 4u64)
+}
+
+/// Build a Version 4 random UUID from two 64-bit random words `(hi, lo)` (RFC 9562 §5.4).
+@inline
+pub fn Uuid.v4_from_u128(hi: u64, lo: u64) -> Uuid {
+    stamp_version_variant(hi, lo, 4u64)
+}
+
+/// Build a Version 5 name-based UUID using FIPS 180-4 SHA-1 over `namespace || name` (RFC 9562 §5.5).
+/// Zero heap allocations for any `name` length via streaming `std.crypto.Sha1`.
+pub fn Uuid.v5(namespace_id: Uuid, name: [u8]) -> Uuid {
+    let ns_bytes: [u8; 16] = namespace_id.to_bytes()
+    let hasher: std.crypto.Sha1 = std.crypto.Sha1.new()
+    hasher.update(ns_bytes)
+    hasher.update(name)
+    let digest: [u8; 20] = hasher.finish()
+    stamp_version_variant(load_u64_be(digest, 0u64), load_u64_be(digest, 8u64), 5u64)
+}
+
+/// Build a Version 5 name-based UUID from a UTF-8 `str` name.
+@inline
+pub fn Uuid.v5_str(namespace_id: Uuid, name: str) -> Uuid {
+    let raw: [u8] = name
+    Uuid.v5(namespace_id, raw)
+}
+
+/// Build a Version 6 time-ordered Gregorian UUID from 60-bit ticks, 14-bit clock sequence, and 6-byte node ID (RFC 9562 §5.6).
+@inline
+pub fn Uuid.v6(ts_100ns: u64, clock_seq: u16, node: [u8; 6]) -> Uuid {
+    let time_hi: u64 = (ts_100ns >> 28u64) & 0xffff_ffffu64
+    let time_mid: u64 = (ts_100ns >> 12u64) & 0xffffu64
+    let time_low: u64 = ts_100ns & 0x0fffu64
+    let hi: u64 = (time_hi << 32u64) | (time_mid << 16u64) | 0x6000u64 | time_low
+    let lo: u64 = 0x8000_0000_0000_0000u64
+        | ((clock_seq.to_u64() & 0x3fffu64) << 48u64)
+        | pack_node(node)
+    Uuid { hi, lo }
+}
+
+/// Build a Version 6 UUID from Unix `(seconds, subsec_nanos)`, 14-bit clock sequence, and 6-byte node ID.
+@inline
+pub fn Uuid.v6_from_unix(seconds: u64, subsec_nanos: u32, clock_seq: u16, node: [u8; 6]) -> Uuid {
+    Uuid.v6(unix_to_gregorian_ticks(seconds, subsec_nanos), clock_seq, node)
+}
+
+/// Reorder a Version 1 UUID into its equivalent sortable Version 6 UUID (RFC 9562 §5.6).
+pub fn Uuid.v1_to_v6(u: Uuid) -> Option<Uuid> {
+    if u.version_num() != 1u8 {
+        return .None
+    }
+    let ticks: u64 = ((u.hi & 0x0fffu64) << 48u64)
+        | (((u.hi >> 16u64) & 0xffffu64) << 32u64)
+        | (u.hi >> 32u64)
+    let time_hi: u64 = (ticks >> 28u64) & 0xffff_ffffu64
+    let time_mid: u64 = (ticks >> 12u64) & 0xffffu64
+    let time_low: u64 = ticks & 0x0fffu64
+    let hi: u64 = (time_hi << 32u64) | (time_mid << 16u64) | 0x6000u64 | time_low
+    .Some(Uuid { hi, lo: u.lo })
+}
+
+/// Reorder a Version 6 UUID back into its equivalent Version 1 UUID.
+pub fn Uuid.v6_to_v1(u: Uuid) -> Option<Uuid> {
+    if u.version_num() != 6u8 {
+        return .None
+    }
+    let ticks: u64 = ((u.hi >> 16u64) << 12u64) | (u.hi & 0x0fffu64)
+    let time_low: u64 = ticks & 0xffff_ffffu64
+    let time_mid: u64 = (ticks >> 32u64) & 0xffffu64
+    let time_hi: u64 = (ticks >> 48u64) & 0x0fffu64
+    let hi: u64 = (time_low << 32u64) | (time_mid << 16u64) | 0x1000u64 | time_hi
+    .Some(Uuid { hi, lo: u.lo })
+}
+
+/// Build a Version 7 Unix-epoch-millisecond sortable UUID from `unix_ms` (48-bit),
+/// `rand_a` (12-bit), and `rand_b` (62-bit) (RFC 9562 §5.7).
+@inline
+pub fn Uuid.v7(unix_ms: u64, rand_a: u16, rand_b: u64) -> Uuid {
+    let hi: u64 = ((unix_ms & 0xffff_ffff_ffffu64) << 16u64)
+        | 0x7000u64
+        | (rand_a.to_u64() & 0x0fffu64)
+    let lo: u64 = 0x8000_0000_0000_0000u64 | (rand_b & 0x3fff_ffff_ffff_ffffu64)
+    Uuid { hi, lo }
+}
+
+/// Build a Version 7 UUID from 48-bit `unix_ms` and 10 random bytes (RFC 9562 §5.7).
+/// The top 4 bits of `rand10[0]` and top 2 bits of `rand10[2]` are replaced with version `7` and RFC 4122 variant `10`.
+@inline
+pub fn Uuid.v7_from_bytes(unix_ms: u64, rand10: [u8; 10]) -> Uuid {
+    let rand_a: u16 = (((rand10[0].to_u16() & 0x0fu16) << 8u16) | rand10[1].to_u16())
+    let rand_b: u64 = load_u64_be(rand10, 2u64) & 0x3fff_ffff_ffff_ffffu64
+    Uuid.v7(unix_ms, rand_a, rand_b)
+}
+
+/// Increment a Version 7 UUID's 74-bit random field by 1 (RFC 9562 §6.2), carrying into `unix_ms` if all 74 bits are set.
+@inline
+@overflow(wrap)
+pub fn Uuid.next_v7(u: Uuid) -> Uuid {
+    let low_mask: u64 = 0x3fff_ffff_ffff_ffffu64
+    let rand_b: u64 = u.lo & low_mask
+    if rand_b < low_mask {
+        Uuid { hi: u.hi, lo: u.lo + 1u64 }
+    } else {
+        let rand_a: u64 = u.hi & 0x0fffu64
+        let ms: u64 = u.hi >> 16u64
+        if rand_a < 0x0fffu64 {
+            Uuid { hi: (ms << 16u64) | 0x7000u64 | (rand_a + 1u64), lo: 0x8000_0000_0000_0000u64 }
+        } else {
+            Uuid { hi: (((ms + 1u64) & 0xffff_ffff_ffffu64) << 16u64) | 0x7000u64, lo: 0x8000_0000_0000_0000u64 }
+        }
+    }
+}
+
+/// Build a Version 8 custom UUID from 16 user-defined bytes, stamping version `8` and RFC 4122 variant (RFC 9562 §5.8).
+@inline
+pub fn Uuid.v8(custom_bytes: [u8; 16]) -> Uuid {
+    stamp_version_variant(load_u64_be(custom_bytes, 0u64), load_u64_be(custom_bytes, 8u64), 8u64)
+}
+
+/// Build a Version 8 custom UUID from two 64-bit words `(hi, lo)`, stamping version `8` and RFC 4122 variant.
+@inline
+pub fn Uuid.v8_from_u128(hi: u64, lo: u64) -> Uuid {
+    stamp_version_variant(hi, lo, 8u64)
+}
+
+/// Build a Version 8 name-based UUID using SHA-256 truncated to 128 bits (RFC 9562 Appendix B.2).
+/// Zero heap allocations via streaming `std.crypto.Sha256`.
+pub fn Uuid.v8_sha256(namespace_id: Uuid, name: [u8]) -> Uuid {
+    let ns_bytes: [u8; 16] = namespace_id.to_bytes()
+    let hasher: std.crypto.Sha256 = std.crypto.Sha256.new()
+    hasher.update(ns_bytes)
+    hasher.update(name)
+    let digest: [u8; 32] = hasher.finish()
+    stamp_version_variant(load_u64_be(digest, 0u64), load_u64_be(digest, 8u64), 8u64)
+}
+
+// --- Inspection ---
+
+/// True iff all 128 bits are zero (`00000000-0000-0000-0000-000000000000`).
+@inline
+pub fn Uuid.is_nil(u: Uuid) -> bool {
+    u.hi == 0u64 && u.lo == 0u64
+}
+
+/// True iff all 128 bits are one (`ffffffff-ffff-ffff-ffff-ffffffffffff`).
+@inline
+pub fn Uuid.is_max(u: Uuid) -> bool {
+    u.hi == std.u64.MAX && u.lo == std.u64.MAX
+}
+
+/// Raw 4-bit version field (`0..=15`) from bits `48..52`.
+@inline
+pub fn Uuid.version_num(u: Uuid) -> u8 {
+    ((u.hi >> 12u64) & 0x0fu64).to_u8()
+}
+
+/// Recognized RFC 9562 version, or `.None` for unassigned version numbers.
+@inline
+pub fn Uuid.version(u: Uuid) -> Option<UuidVersion> {
+    let n: u8 = u.version_num()
+    match n {
+        0u8 if u.is_nil() => .Some(.Nil),
+        1u8 => .Some(.Mac),
+        2u8 => .Some(.Dce),
+        3u8 => .Some(.Md5),
+        4u8 => .Some(.Random),
+        5u8 => .Some(.Sha1),
+        6u8 => .Some(.SortMac),
+        7u8 => .Some(.SortRand),
+        8u8 => .Some(.Custom),
+        15u8 if u.is_max() => .Some(.Max),
+        _ => .None,
+    }
+}
+
+/// Variant field decoded per RFC 9562 §4.1.
+@inline
+pub fn Uuid.variant(u: Uuid) -> UuidVariant {
+    let b8: u8 = ((u.lo >> 56u64) & 0xffu64).to_u8()
+    if (b8 & 0x80u8) == 0u8 {
+        .NCS
+    } else if (b8 & 0xc0u8) == 0x80u8 {
+        .RFC4122
+    } else if (b8 & 0xe0u8) == 0xc0u8 {
+        .Microsoft
+    } else {
+        .Future
+    }
+}
+
+/// Extract the 48-bit Unix epoch millisecond timestamp from a Version 7 UUID.
+/// Returns `.None` for non-v7 UUIDs.
+@inline
+pub fn Uuid.timestamp_ms(u: Uuid) -> Option<u64> {
+    if u.version_num() == 7u8 && u.variant() is .RFC4122 {
+        .Some(u.hi >> 16u64)
+    } else {
+        .None
+    }
+}
+
+/// Extract the 60-bit Gregorian 100ns timestamp from a Version 1 or Version 6 UUID.
+/// Returns `.None` for other versions.
+@inline
+pub fn Uuid.timestamp_gregorian(u: Uuid) -> Option<u64> {
+    if !(u.variant() is .RFC4122) {
+        return .None
+    }
+    let v: u8 = u.version_num()
+    if v == 1u8 {
+        let ticks: u64 = ((u.hi & 0x0fffu64) << 48u64)
+            | (((u.hi >> 16u64) & 0xffffu64) << 32u64)
+            | (u.hi >> 32u64)
+        .Some(ticks)
+    } else if v == 6u8 {
+        let ticks: u64 = ((u.hi >> 16u64) << 12u64) | (u.hi & 0x0fffu64)
+        .Some(ticks)
+    } else {
+        .None
+    }
+}
+
+/// Extract the 14-bit clock sequence from a Version 1 or Version 6 UUID.
+@inline
+pub fn Uuid.clock_seq(u: Uuid) -> Option<u16> {
+    let v: u8 = u.version_num()
+    if (v == 1u8 || v == 6u8) && u.variant() is .RFC4122 {
+        .Some(((u.lo >> 48u64) & 0x3fffu64).to_u16())
+    } else {
+        .None
+    }
+}
+
+/// Extract the 6-byte node ID from a Version 1 or Version 6 UUID.
+@inline
+pub fn Uuid.node_id(u: Uuid) -> Option<[u8; 6]> {
+    let v: u8 = u.version_num()
+    if (v == 1u8 || v == 6u8) && u.variant() is .RFC4122 {
+        .Some([
+            ((u.lo >> 40u64) & 0xffu64).to_u8(),
+            ((u.lo >> 32u64) & 0xffu64).to_u8(),
+            ((u.lo >> 24u64) & 0xffu64).to_u8(),
+            ((u.lo >> 16u64) & 0xffu64).to_u8(),
+            ((u.lo >> 8u64) & 0xffu64).to_u8(),
+            (u.lo & 0xffu64).to_u8(),
+        ])
+    } else {
+        .None
+    }
+}
+
+// --- Zero-alloc LUT Parsing ---
+
+/// Decode `count` hex nibbles starting at `b[off..off + count]` (each validated against `HEX_DECODE`),
+/// shifting them big-endian into `acc`. Returns `acc` or fails `ParseError.InvalidChar`.
+@inline
+priv fn parse_hex_chunk(b: [u8], off: u64, count: u64, base_offset: u64) -> u64
+    fails { ParseError }
+    requires off + count <= b.len && count <= 16u64
+{
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let ch: u8 = b[off + i]
+        let v: u8 = HEX_DECODE[ch.to_u64()]
+        if v == LUT_INVALID {
+            fail ParseError.InvalidChar { byte: ch, at: base_offset + off + i }
+        }
+        acc = (acc << 4u64) | v.to_u64()
+    }
+    acc
+}
+
+/// Parse 32 contiguous hex ASCII bytes into a `Uuid`.
+@inline
+priv fn parse_simple_bytes(b: [u8], base_offset: u64) -> Uuid fails { ParseError } {
+    if b.len != 32u64 {
+        fail ParseError.InvalidLength { expected: 32u64, found: b.len }
+    }
+    let hi: u64 = parse_hex_chunk(b, 0u64, 16u64, base_offset)?
+    let lo: u64 = parse_hex_chunk(b, 16u64, 16u64, base_offset)?
+    Uuid { hi, lo }
+}
+
+/// Parse a canonical 36-byte hyphenated UUID (`8-4-4-4-12`, case-insensitive ASCII).
+@inline
+priv fn parse_hyphenated_bytes(b: [u8], base_offset: u64) -> Uuid fails { ParseError } {
+    if b.len != 36u64 {
+        fail ParseError.InvalidLength { expected: 36u64, found: b.len }
+    }
+    if b[8] != 45u8 { fail ParseError.InvalidHyphen { at: base_offset + 8u64 } }
+    if b[13] != 45u8 { fail ParseError.InvalidHyphen { at: base_offset + 13u64 } }
+    if b[18] != 45u8 { fail ParseError.InvalidHyphen { at: base_offset + 18u64 } }
+    if b[23] != 45u8 { fail ParseError.InvalidHyphen { at: base_offset + 23u64 } }
+    let g0: u64 = parse_hex_chunk(b, 0u64, 8u64, base_offset)?
+    let g1: u64 = parse_hex_chunk(b, 9u64, 4u64, base_offset)?
+    let g2: u64 = parse_hex_chunk(b, 14u64, 4u64, base_offset)?
+    let g3: u64 = parse_hex_chunk(b, 19u64, 4u64, base_offset)?
+    let g4: u64 = parse_hex_chunk(b, 24u64, 12u64, base_offset)?
+    Uuid {
+        hi: (g0 << 32u64) | (g1 << 16u64) | g2,
+        lo: (g3 << 48u64) | g4,
+    }
+}
+
+/// Case-insensitive check for ASCII prefix `urn:uuid:` (9 bytes).
+@inline
+priv fn has_urn_prefix(b: [u8]) -> bool {
+    if b.len < 9u64 { return false }
+    ((b[0] | 32u8) == 117u8)
+        && ((b[1] | 32u8) == 114u8)
+        && ((b[2] | 32u8) == 110u8)
+        && (b[3] == 58u8)
+        && ((b[4] | 32u8) == 117u8)
+        && ((b[5] | 32u8) == 117u8)
+        && ((b[6] | 32u8) == 105u8)
+        && ((b[7] | 32u8) == 100u8)
+        && (b[8] == 58u8)
+}
+
+/// Parse a UUID from raw ASCII bytes in any standard representation:
+/// simple (32B), hyphenated (36B), braced `{...}` (38B), or URN `urn:uuid:...` (45B).
+/// Zero heap allocations.
+@inline
+pub fn Uuid.parse_ascii(b: [u8]) -> Uuid fails { ParseError } {
+    let n: u64 = b.len
+    if n == 36u64 {
+        parse_hyphenated_bytes(b, 0u64)?
+    } else if n == 32u64 {
+        parse_simple_bytes(b, 0u64)?
+    } else if n == 38u64 {
+        if b[0] != 123u8 || b[37] != 125u8 {
+            fail ParseError.InvalidBraces
+        }
+        parse_hyphenated_bytes(b[1u64..37u64], 1u64)?
+    } else if n == 45u64 {
+        if !has_urn_prefix(b) {
+            fail ParseError.InvalidPrefix
+        }
+        parse_hyphenated_bytes(b[9u64..45u64], 9u64)?
+    } else {
+        fail ParseError.InvalidLength { expected: 36u64, found: n }
+    }
+}
+
+/// Parse a UUID from a string in any standard format: hyphenated, simple, braced, or URN.
+/// Case-insensitive hex and case-insensitive `urn:uuid:` prefix; zero heap allocations.
+@inline
+pub fn Uuid.parse(s: str) -> Uuid fails { ParseError } {
+    let b: [u8] = s
+    Uuid.parse_ascii(b)?
+}
+
+/// Alias for [[Uuid.parse]] matching `Ulid.from_str`, `Ksuid.from_str`, and `Snowflake.from_str`.
+@inline
+pub fn Uuid.from_str(s: str) -> Uuid fails { ParseError } {
+    Uuid.parse(s)?
+}
+
+/// Parse strictly a 36-character hyphenated UUID (`8-4-4-4-12`).
+@inline
+pub fn Uuid.parse_hyphenated(s: str) -> Uuid fails { ParseError } {
+    let b: [u8] = s
+    parse_hyphenated_bytes(b, 0u64)?
+}
+
+/// Parse strictly a 32-character unhyphenated hex UUID.
+@inline
+pub fn Uuid.parse_simple(s: str) -> Uuid fails { ParseError } {
+    let b: [u8] = s
+    parse_simple_bytes(b, 0u64)?
+}
+
+/// Parse strictly a 38-character braced Microsoft-style UUID (`{8-4-4-4-12}`).
+@inline
+pub fn Uuid.parse_braced(s: str) -> Uuid fails { ParseError } {
+    let b: [u8] = s
+    if b.len != 38u64 {
+        fail ParseError.InvalidLength { expected: 38u64, found: b.len }
+    }
+    if b[0] != 123u8 || b[37] != 125u8 {
+        fail ParseError.InvalidBraces
+    }
+    parse_hyphenated_bytes(b[1u64..37u64], 1u64)?
+}
+
+/// Parse strictly a 45-character URN UUID (`urn:uuid:8-4-4-4-12`, case-insensitive prefix).
+@inline
+pub fn Uuid.parse_urn(s: str) -> Uuid fails { ParseError } {
+    let b: [u8] = s
+    if b.len != 45u64 {
+        fail ParseError.InvalidLength { expected: 45u64, found: b.len }
+    }
+    if !has_urn_prefix(b) {
+        fail ParseError.InvalidPrefix
+    }
+    parse_hyphenated_bytes(b[9u64..45u64], 9u64)?
+}
+
+// --- Zero-Intermediate-Alloc Formatting ---
+
+/// Write `count` hex digits of `word` (starting from nibble `shift_top` down by 4) into `out[off..off + count]`.
+@inline
+priv fn write_hex_nibbles(mut out: [u8], off: u64, word: u64, shift_top: u64, count: u64, upper: bool)
+    requires off + count <= out.len
+{
+    let lut: [u8; 16] = if upper { HEX_UPPER } else { HEX_LOWER }
+    let shift: u64 = shift_top
+    for i in 0u64..count {
+        out[off + i] = lut[((word >> shift) & 0x0fu64)]
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+}
+
+/// Write 36 hyphenated ASCII bytes of `u` starting at `out[off..off + 36]`.
+@inline
+priv fn write_hyphenated_at(u: Uuid, mut out: [u8], off: u64, upper: bool) requires off + 36u64 <= out.len {
+    write_hex_nibbles(mut out, off, u.hi, 60u64, 8u64, upper)
+    out[off + 8u64] = 45u8
+    write_hex_nibbles(mut out, off + 9u64, u.hi, 28u64, 4u64, upper)
+    out[off + 13u64] = 45u8
+    write_hex_nibbles(mut out, off + 14u64, u.hi, 12u64, 4u64, upper)
+    out[off + 18u64] = 45u8
+    write_hex_nibbles(mut out, off + 19u64, u.lo, 60u64, 4u64, upper)
+    out[off + 23u64] = 45u8
+    write_hex_nibbles(mut out, off + 24u64, u.lo, 44u64, 12u64, upper)
+}
+
+/// Format `u` as 36 hyphenated ASCII bytes directly into `out[0..36]` (zero allocations).
+@inline
+pub fn Uuid.write_hyphenated_bytes(u: Uuid, mut out: [u8], upper: bool) requires out.len >= 36u64 {
+    write_hyphenated_at(u, mut out, 0u64, upper)
+}
+
+/// Format `u` as 32 simple hex ASCII bytes directly into `out[0..32]` (zero allocations).
+@inline
+pub fn Uuid.write_simple_bytes(u: Uuid, mut out: [u8], upper: bool) requires out.len >= 32u64 {
+    write_hex_nibbles(mut out, 0u64, u.hi, 60u64, 16u64, upper)
+    write_hex_nibbles(mut out, 16u64, u.lo, 60u64, 16u64, upper)
+}
+
+/// Format `u` as 38 braced ASCII bytes directly into `out[0..38]` (zero allocations).
+@inline
+pub fn Uuid.write_braced_bytes(u: Uuid, mut out: [u8], upper: bool) requires out.len >= 38u64 {
+    out[0] = 123u8
+    write_hyphenated_at(u, mut out, 1u64, upper)
+    out[37] = 125u8
+}
+
+/// Format `u` as 45 URN ASCII bytes (`urn:uuid:...`) directly into `out[0..45]` (zero allocations).
+@inline
+pub fn Uuid.write_urn_bytes(u: Uuid, mut out: [u8], upper: bool) requires out.len >= 45u64 {
+    out[0] = 117u8; out[1] = 114u8; out[2] = 110u8; out[3] = 58u8
+    out[4] = 117u8; out[5] = 117u8; out[6] = 105u8; out[7] = 100u8; out[8] = 58u8
+    write_hyphenated_at(u, mut out, 9u64, upper)
+}
+
+/// Encode `u` as a stack-allocated `[u8; 36]` lowercase hyphenated ASCII array (zero heap allocations).
+@inline
+pub fn Uuid.encode_hyphenated(u: Uuid) -> [u8; 36] {
+    let out: [u8; 36] = [0u8; 36]
+    u.write_hyphenated_bytes(mut out, false)
+    out
+}
+
+/// Encode `u` as a stack-allocated `[u8; 36]` uppercase hyphenated ASCII array (zero heap allocations).
+@inline
+pub fn Uuid.encode_hyphenated_upper(u: Uuid) -> [u8; 36] {
+    let out: [u8; 36] = [0u8; 36]
+    u.write_hyphenated_bytes(mut out, true)
+    out
+}
+
+/// Encode `u` as a stack-allocated `[u8; 32]` lowercase simple hex array (zero heap allocations).
+@inline
+pub fn Uuid.encode_simple(u: Uuid) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    u.write_simple_bytes(mut out, false)
+    out
+}
+
+/// Encode `u` as a stack-allocated `[u8; 38]` braced lowercase array (zero heap allocations).
+@inline
+pub fn Uuid.encode_braced(u: Uuid) -> [u8; 38] {
+    let out: [u8; 38] = [0u8; 38]
+    u.write_braced_bytes(mut out, false)
+    out
+}
+
+/// Encode `u` as a stack-allocated `[u8; 45]` URN lowercase array (zero heap allocations).
+@inline
+pub fn Uuid.encode_urn(u: Uuid) -> [u8; 45] {
+    let out: [u8; 45] = [0u8; 45]
+    u.write_urn_bytes(mut out, false)
+    out
+}
+
+/// Append lowercase hyphenated `u` into `out` (`std.text.Builder`) with a single reservation.
+@inline
+pub fn Uuid.write_hyphenated(u: Uuid, mut out: std.text.Builder) {
+    let buf: [u8; 36] = u.encode_hyphenated()
+    push_ascii_bytes(mut out, buf)
+}
+
+/// Append uppercase hyphenated `u` into `out` (`std.text.Builder`) with a single reservation.
+@inline
+pub fn Uuid.write_hyphenated_upper(u: Uuid, mut out: std.text.Builder) {
+    let buf: [u8; 36] = u.encode_hyphenated_upper()
+    push_ascii_bytes(mut out, buf)
+}
+
+/// Append lowercase simple 32-hex `u` into `out` (`std.text.Builder`).
+@inline
+pub fn Uuid.write_simple(u: Uuid, mut out: std.text.Builder) {
+    let buf: [u8; 32] = u.encode_simple()
+    push_ascii_bytes(mut out, buf)
+}
+
+/// Append braced `{...}` lowercase `u` into `out` (`std.text.Builder`).
+@inline
+pub fn Uuid.write_braced(u: Uuid, mut out: std.text.Builder) {
+    let buf: [u8; 38] = u.encode_braced()
+    push_ascii_bytes(mut out, buf)
+}
+
+/// Append URN `urn:uuid:...` lowercase `u` into `out` (`std.text.Builder`).
+@inline
+pub fn Uuid.write_urn(u: Uuid, mut out: std.text.Builder) {
+    let buf: [u8; 45] = u.encode_urn()
+    push_ascii_bytes(mut out, buf)
+}
+
+/// Format `u` as canonical lowercase hyphenated string (`550e8400-e29b-41d4-a716-446655440000`).
+@inline
+pub fn Uuid.to_hyphenated(u: Uuid) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(36u64)
+    u.write_hyphenated(mut b)
+    b.finish()
+}
+
+/// Format `u` as uppercase hyphenated string (`550E8400-E29B-41D4-A716-446655440000`).
+@inline
+pub fn Uuid.to_hyphenated_upper(u: Uuid) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(36u64)
+    u.write_hyphenated_upper(mut b)
+    b.finish()
+}
+
+/// Format `u` as 32-character lowercase unhyphenated hex string.
+@inline
+pub fn Uuid.to_simple(u: Uuid) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    u.write_simple(mut b)
+    b.finish()
+}
+
+/// Format `u` as 32-character uppercase unhyphenated hex string.
+@inline
+pub fn Uuid.to_simple_upper(u: Uuid) -> str {
+    let buf: [u8; 32] = [0u8; 32]
+    u.write_simple_bytes(mut buf, true)
+    let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    push_ascii_bytes(mut b, buf)
+    b.finish()
+}
+
+/// Format `u` as 38-character lowercase braced string (`{550e8400-e29b-41d4-a716-446655440000}`).
+@inline
+pub fn Uuid.to_braced(u: Uuid) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(38u64)
+    u.write_braced(mut b)
+    b.finish()
+}
+
+/// Format `u` as 38-character uppercase braced string.
+@inline
+pub fn Uuid.to_braced_upper(u: Uuid) -> str {
+    let buf: [u8; 38] = [0u8; 38]
+    u.write_braced_bytes(mut buf, true)
+    let b: std.text.Builder = std.text.Builder.with_capacity(38u64)
+    push_ascii_bytes(mut b, buf)
+    b.finish()
+}
+
+/// Format `u` as 45-character lowercase URN string (`urn:uuid:550e8400-e29b-41d4-a716-446655440000`).
+@inline
+pub fn Uuid.to_urn(u: Uuid) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(45u64)
+    u.write_urn(mut b)
+    b.finish()
+}
+
+/// Format `u` as 45-character URN string with uppercase hex digits (`urn:uuid:550E8400-...`).
+@inline
+pub fn Uuid.to_urn_upper(u: Uuid) -> str {
+    let buf: [u8; 45] = [0u8; 45]
+    u.write_urn_bytes(mut buf, true)
+    let b: std.text.Builder = std.text.Builder.with_capacity(45u64)
+    push_ascii_bytes(mut b, buf)
+    b.finish()
+}
+
+// --- Deterministic Seeded Generator (caps: []) ---
+
+/// Pure, deterministic (`caps: []`) UUID generator backed by `Xoroshiro128`,
+/// maintaining monotonic ordering for v7 UUIDs and clock sequence state for v1/v6.
+@derive(Copy, Eq, Show)
+pub struct UuidGenerator {
+    priv rng: Xoroshiro128,
+    priv last_v7: Uuid,
+    priv has_v7: bool,
+    priv clock_seq: u16,
+    priv last_gregorian: u64,
+    priv has_gregorian: bool,
+}
+
+/// Create a deterministic `UuidGenerator` from a 64-bit `seed`.
+pub fn UuidGenerator.seeded(seed: u64) -> UuidGenerator {
+    let rng: Xoroshiro128 = Xoroshiro128.seeded(seed)
+    let cs: u16 = rng.next_u16() & 0x3fffu16
+    UuidGenerator {
+        rng,
+        last_v7: Uuid.nil(),
+        has_v7: false,
+        clock_seq: cs,
+        last_gregorian: 0u64,
+        has_gregorian: false,
+    }
+}
+
+/// Generate the next Version 4 UUID from the internal PRNG.
+@inline
+pub fn UuidGenerator.next_v4(mut g: UuidGenerator) -> Uuid {
+    let hi: u64 = g.rng.next_u64()
+    let lo: u64 = g.rng.next_u64()
+    Uuid.v4_from_u128(hi, lo)
+}
+
+/// Generate the next strictly monotonic Version 7 UUID for `unix_ms`.
+/// Within the same millisecond (or on backward clock jump), increments the 74-bit random field.
+pub fn UuidGenerator.next_v7(mut g: UuidGenerator, unix_ms: u64) -> Uuid {
+    let ms: u64 = unix_ms & 0xffff_ffff_ffffu64
+    let r10: [u8; 10] = g.rng.next_bytes10()
+    let fresh: Uuid = Uuid.v7_from_bytes(ms, r10)
+    let id: Uuid = if g.has_v7 && !(std.Ord.cmp(fresh, g.last_v7) is Ordering.Greater) {
+        g.last_v7.next_v7()
+    } else {
+        fresh
+    }
+    g.last_v7 = id
+    g.has_v7 = true
+    id
+}
+
+/// Generate the next Version 1 UUID for `ts_100ns` and `node`, advancing `clock_seq` on non-increasing timestamps.
+pub fn UuidGenerator.next_v1(mut g: UuidGenerator, ts_100ns: u64, node: [u8; 6]) -> Uuid {
+    if g.has_gregorian && ts_100ns <= g.last_gregorian {
+        g.clock_seq = (g.clock_seq + 1u16) & 0x3fffu16
+    }
+    g.last_gregorian = ts_100ns
+    g.has_gregorian = true
+    Uuid.v1(ts_100ns, g.clock_seq, node)
+}
+
+/// Generate the next Version 6 UUID for `ts_100ns` and `node`, advancing `clock_seq` on non-increasing timestamps.
+pub fn UuidGenerator.next_v6(mut g: UuidGenerator, ts_100ns: u64, node: [u8; 6]) -> Uuid {
+    if g.has_gregorian && ts_100ns <= g.last_gregorian {
+        g.clock_seq = (g.clock_seq + 1u16) & 0x3fffu16
+    }
+    g.last_gregorian = ts_100ns
+    g.has_gregorian = true
+    Uuid.v6(ts_100ns, g.clock_seq, node)
+}
+
+/// Generate a batch of `count` Version 4 UUIDs.
+pub fn UuidGenerator.next_v4_batch(mut g: UuidGenerator, count: u64) -> Vec<Uuid> {
+    let out: Vec<Uuid> = Vec.with_capacity<Uuid>(count)
+    for _ in 0u64..count {
+        out.push(g.next_v4())
+    }
+    out
+}
+
+/// Generate a batch of `count` strictly monotonic Version 7 UUIDs at `unix_ms`.
+pub fn UuidGenerator.next_v7_batch(mut g: UuidGenerator, unix_ms: u64, count: u64) -> Vec<Uuid> {
+    let out: Vec<Uuid> = Vec.with_capacity<Uuid>(count)
+    for _ in 0u64..count {
+        out.push(g.next_v7(unix_ms))
+    }
+    out
+}

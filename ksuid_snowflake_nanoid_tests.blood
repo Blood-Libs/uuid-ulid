@@ -1,0 +1,208 @@
+/// Conformance and edge-case test suite for KSUID, Snowflake, NanoID, and deterministic PRNGs.
+namespace uuid_ulid
+
+// --- KSUID Tests (Segment Reference Vectors) ---
+
+test "KSUID Segment official reference vectors, nil, max, and overflow" {
+    let k1: Ksuid = Ksuid.from_str("0ujtsYcgvSTl8PAuAdqWYSMnLOv")?
+    assert k1.raw_timestamp() == 107_608_047u32
+    assert k1.timestamp() == 1_507_608_047u64
+    assert k1.to_str() == "0ujtsYcgvSTl8PAuAdqWYSMnLOv"
+    let expected_bytes1: [u8; 20] = [
+        0x06u8, 0x69u8, 0xf7u8, 0xefu8,
+        0xb5u8, 0xa1u8, 0xcdu8, 0x34u8, 0xb5u8, 0xf9u8, 0x9du8, 0x11u8,
+        0x54u8, 0xfbu8, 0x68u8, 0x53u8, 0x34u8, 0x5cu8, 0x97u8, 0x35u8,
+    ]
+    assert k1.to_bytes() == expected_bytes1
+    assert Ksuid.from_bytes(expected_bytes1) == k1
+    assert Ksuid.from_parts(1_507_608_047u64, k1.payload())? == k1
+
+    let k2: Ksuid = Ksuid.from_str("0o5sKzFDBc56T8mbUP8wH1KpSX7")?
+    assert k2.raw_timestamp() == 95_004_740u32
+    assert k2.timestamp() == 1_495_004_740u64
+    assert k2.to_str() == "0o5sKzFDBc56T8mbUP8wH1KpSX7"
+    let expected_bytes2: [u8; 20] = [
+        0x05u8, 0xa9u8, 0xa8u8, 0x44u8,
+        0x66u8, 0x9fu8, 0x7eu8, 0xfdu8, 0x7bu8, 0x6fu8, 0xe8u8, 0x12u8,
+        0x27u8, 0x84u8, 0x86u8, 0x08u8, 0x58u8, 0x78u8, 0x56u8, 0x3du8,
+    ]
+    assert k2.to_bytes() == expected_bytes2
+
+    assert k2 < k1
+    assert k2.to_str() < k1.to_str()
+
+    let nil: Ksuid = Ksuid.nil()
+    let max: Ksuid = Ksuid.max()
+    assert nil.is_nil() && !nil.is_max()
+    assert max.is_max() && !max.is_nil()
+    assert nil.to_str() == "000000000000000000000000000"
+    assert max.to_str() == "aWgEPTl1tmebfsQzFP4bxwgy80V"
+    assert Ksuid.from_str("000000000000000000000000000")? == nil
+    assert Ksuid.from_str("aWgEPTl1tmebfsQzFP4bxwgy80V")? == max
+    assert "${k1}" == "0ujtsYcgvSTl8PAuAdqWYSMnLOv"
+
+    let kb: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    k1.write_str(mut kb)
+    assert kb.finish() == "0ujtsYcgvSTl8PAuAdqWYSMnLOv"
+
+    assert (try Ksuid.from_str("aWgEPTl1tmebfsQzFP4bxwgy80W")) is .Err(.Overflow)
+    assert (try Ksuid.from_str("zzzzzzzzzzzzzzzzzzzzzzzzzzz")) is .Err(.Overflow)
+    assert (try Ksuid.from_str("0ujtsYcgvSTl8PAuAdqWYSMnLO")) is .Err(.InvalidLength { expected: 27u64, found: 26u64 })
+    assert (try Ksuid.from_str("0ujtsYcgvSTl8PAuAdqWYSMnLO-")) is .Err(.InvalidChar { at: 26u64, .. })
+
+    assert (try Ksuid.from_parts(KSUID_EPOCH - 1u64, [0u8; 16])) is .Err(.ClockMovedBackwards { .. })
+    assert (try Ksuid.from_parts(KSUID_EPOCH + std.u32.MAX.to_u64() + 1u64, [0u8; 16])) is .Err(.TimestampOverflow { .. })
+
+    let kg: KsuidGenerator = KsuidGenerator.seeded(123u64)
+    let a: Ksuid = kg.next(1_700_000_000u64)?
+    let b: Ksuid = kg.next(1_700_000_001u64)?
+    assert a < b
+    assert a.to_str() < b.to_str()
+}
+
+// --- Snowflake Tests (Discord, Twitter, Custom, Clock Rollback, Sequence Overflow) ---
+
+test "Snowflake official Discord and Twitter reference vectors" {
+    let disc_cfg: SnowflakeConfig = SnowflakeConfig.discord()
+    let disc: Snowflake = Snowflake.from_str("175928847299117063")?
+    assert disc.to_u64() == 175_928_847_299_117_063u64
+    assert disc.to_str() == "175928847299117063"
+    assert "${disc}" == "175928847299117063"
+    assert disc.extract_timestamp_ms(disc_cfg) == 1_462_015_105_796u64
+    assert disc.extract_worker_id(disc_cfg) == 32u64
+    assert disc.extract_sequence(disc_cfg) == 7u64
+    assert Snowflake.compose(disc_cfg, 1_462_015_105_796u64, 32u64, 7u64)? == disc
+
+    let tw_cfg: SnowflakeConfig = SnowflakeConfig.twitter()
+    let tw: Snowflake = Snowflake.from_str("1541815603606036480")?
+    assert tw.extract_timestamp_ms(tw_cfg) == 1_656_432_460_105u64
+    assert tw.extract_worker_id(tw_cfg) == 378u64
+    assert tw.extract_sequence(tw_cfg) == 0u64
+    assert Snowflake.compose(tw_cfg, 1_656_432_460_105u64, 378u64, 0u64)? == tw
+
+    assert Snowflake.from_str("0")?.to_u64() == 0u64
+    assert Snowflake.from_str("18446744073709551615")?.to_u64() == std.u64.MAX
+    assert (try Snowflake.from_str("18446744073709551616")) is .Err(.Overflow)
+    assert (try Snowflake.from_str("")) is .Err(.InvalidLength { expected: 1u64, found: 0u64 })
+    assert (try Snowflake.from_str("123a5")) is .Err(.InvalidChar { at: 3u64, .. })
+}
+
+test "SnowflakeGenerator monotonicity, clock rollback protection, and sequence overflow" {
+    let g: SnowflakeGenerator = SnowflakeGenerator.twitter_dc(5u64, 17u64)?
+    assert g.worker_id() == ((5u64 << 5u64) | 17u64)
+
+    let t0: u64 = 1_700_000_000_000u64
+    let id0: Snowflake = g.generate(t0)?
+    let id1: Snowflake = g.generate(t0)?
+    let id2: Snowflake = g.generate(t0 + 1u64)?
+    assert id0 < id1 && id1 < id2
+    assert g.extract_timestamp_ms(id0) == t0
+    assert g.extract_sequence(id0) == 0u64
+    assert g.extract_sequence(id1) == 1u64
+    assert g.extract_timestamp_ms(id2) == t0 + 1u64
+    assert g.extract_sequence(id2) == 0u64
+    assert g.extract_worker_id(id2) == g.worker_id()
+
+    assert (try g.generate(t0)) is .Err(.ClockMovedBackwards { last_ms: 1_700_000_000_001u64, now_ms: 1_700_000_000_000u64 })
+
+    let small_cfg: SnowflakeConfig = SnowflakeConfig.custom(1_700_000_000_000u64, 41u8, 4u8, 2u8)?
+    let sg: SnowflakeGenerator = SnowflakeGenerator.new(small_cfg, 9u64)?
+    let s0: Snowflake = sg.generate(1_700_000_000_010u64)?
+    let s1: Snowflake = sg.generate(1_700_000_000_010u64)?
+    let s2: Snowflake = sg.generate(1_700_000_000_010u64)?
+    let s3: Snowflake = sg.generate(1_700_000_000_010u64)?
+    assert s0 < s1 && s1 < s2 && s2 < s3
+    assert (try sg.generate(1_700_000_000_010u64)) is .Err(.SequenceOverflow)
+
+    let s4: Snowflake = sg.generate_monotonic(1_700_000_000_010u64)?
+    assert s3 < s4
+    assert sg.extract_timestamp_ms(s4) == 1_700_000_000_011u64
+    assert sg.extract_sequence(s4) == 0u64
+
+    assert (try SnowflakeConfig.custom(0u64, 42u8, 12u8, 12u8)) is .Err(.InvalidConfig)
+    assert (try SnowflakeGenerator.new(small_cfg, 16u64)) is .Err(.InvalidConfig)
+}
+
+// --- NanoID Tests ---
+
+test "NanoID unbiased rejection sampling, standard alphabets, Unicode, and errors" {
+    assert nanoid_mask(64u64) == 63u8
+    assert nanoid_mask(3u64) == 3u8
+    assert nanoid_mask(1u64) == 0u8
+    assert nanoid_mask(256u64) == 255u8
+
+    let b: [u8; 4] = [0u8, 1u8, 63u8, 64u8]
+    assert nanoid_url_safe_from_bytes(4u64, b)? == "_-Z_"
+
+    let sample: [u8; 6] = [3u8, 0u8, 7u8, 1u8, 255u8, 2u8]
+    assert nanoid_from_bytes("abc", 3u64, sample)? == "abc"
+
+    let short_sample: [u8; 3] = [3u8, 7u8, 0u8]
+    assert (try nanoid_from_bytes("abc", 2u64, short_sample)) is .Err(.NotEnoughBytes { needed: 2u64, provided: 3u64 })
+
+    assert nanoid_from_bytes("x", 5u64, [9u8, 8u8, 7u8, 6u8, 5u8])? == "xxxxx"
+    assert nanoid_from_bytes("abc", 0u64, [])? == ""
+
+    let uni_bytes: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
+    assert nanoid_from_bytes("αβγδ", 4u64, uni_bytes)? == "αβγδ"
+    assert (try nanoid_from_bytes("", 4u64, uni_bytes)) is .Err(.EmptyAlphabet)
+
+    let ng1: NanoIdGenerator = NanoIdGenerator.seeded(777u64)
+    let ng2: NanoIdGenerator = NanoIdGenerator.seeded(777u64)
+    let n1: str = ng1.next()
+    let n2: str = ng2.next()
+    assert n1.len() == 21u64
+    assert n1 == n2
+    assert ng1.next() != n1
+    let custom_id: str = ng1.next_custom(NANOID_ALPHABET_HEX_LOWER, 32u64)?
+    assert custom_id.len() == 32u64
+    let uni_prng: str = ng1.next_custom("αβγδ", 8u64)?
+    assert uni_prng.len() == 16u64
+}
+
+// --- PRNG Tests (SplitMix64 & Xoroshiro128) ---
+
+test "SplitMix64 and Xoroshiro128 determinism, zero-state guard, jump, and fill_bytes" {
+    let sm1: SplitMix64 = SplitMix64.seeded(0u64)
+    let sm2: SplitMix64 = SplitMix64.seeded(0u64)
+    let w1: u64 = sm1.next_u64()
+    let w2: u64 = sm2.next_u64()
+    assert w1 == w2
+    assert w1 == 0xe220_a839_7b1d_cdafu64
+
+    let x1: Xoroshiro128 = Xoroshiro128.seeded(12345u64)
+    let x2: Xoroshiro128 = Xoroshiro128.seeded(12345u64)
+    assert x1.next_u64() == x2.next_u64()
+
+    let x_jumped: Xoroshiro128 = x1
+    x_jumped.jump()
+    assert x_jumped.state() != x1.state()
+    assert x_jumped.next_u64() != x1.next_u64()
+
+    let z: Xoroshiro128 = Xoroshiro128.from_state(0u64, 0u64)
+    let za: u64 = z.next_u64()
+    let zb: u64 = z.next_u64()
+    assert za != 0u64 && zb != za
+
+    let buf11: [u8; 11] = [0u8; 11]
+    x1.fill_bytes(mut buf11)
+    let nonzero: bool = false
+    for i in 0u64..11u64 {
+        if buf11[i] != 0u8 { nonzero = true }
+    }
+    assert nonzero
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_ksuid_snowflake_hot_path() -> bool fails { ParseError } {
+    let kb: [u8] = "0ujtsYcgvSTl8PAuAdqWYSMnLOv"
+    let k: Ksuid = Ksuid.parse_ascii(kb)?
+    let enc: [u8; 27] = k.encode_bytes()
+    let k2: Ksuid = Ksuid.parse_ascii(enc)?
+    let sf: Snowflake = Snowflake.from_str("175928847299117063")?
+    k == k2 && sf.to_u64() == 175_928_847_299_117_063u64
+}
+
+test "KSUID and Snowflake hot parse/encode paths execute with zero heap allocations" {
+    assert zero_alloc_ksuid_snowflake_hot_path()?
+}

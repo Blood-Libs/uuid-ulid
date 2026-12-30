@@ -1,0 +1,232 @@
+/// NanoID: compact, URL-friendly unique string IDs using unbiased power-of-two bitmask
+/// rejection sampling with explicit caller-supplied entropy (`caps: []`, zero modulo bias).
+namespace uuid_ulid
+
+/// Default NanoID 64-character URL-safe alphabet (`_-0-9a-zA-Z`).
+pub const NANOID_ALPHABET_URL_SAFE: str = "_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// 62-character ASCII alphanumeric alphabet (`0-9a-zA-Z`).
+pub const NANOID_ALPHABET_ALPHANUMERIC: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+/// 36-character lowercase alphanumeric alphabet (`0-9a-z`).
+pub const NANOID_ALPHABET_LOWER_ALNUM: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+/// 16-character lowercase hexadecimal alphabet (`0-9a-f`).
+pub const NANOID_ALPHABET_HEX_LOWER: str = "0123456789abcdef"
+
+/// 49-character human-readable alphabet omitting ambiguous lookalike glyphs (`0,1,2,5,I,L,O,S,U,Z,l,o,s,u,z`).
+pub const NANOID_ALPHABET_NO_LOOKALIKES: str = "346789ABCDEFGHJKLMNPQRTUVWXYabcdefghijkmnpqrtwxyz"
+
+/// Default NanoID length (21 characters ~= 126 bits of entropy with `NANOID_ALPHABET_URL_SAFE`).
+pub const NANOID_DEFAULT_LEN: u64 = 21u64
+
+/// Compute the smallest bitmask `(2^k - 1) >= (alphabet_len - 1)` for unbiased rejection sampling.
+@inline
+pub fn nanoid_mask(alphabet_len: u64) -> u8 requires alphabet_len >= 1u64 && alphabet_len <= 256u64 {
+    if alphabet_len <= 1u64 {
+        return 0u8
+    }
+    let m: u64 = alphabet_len - 1u64
+    let mask: u64 = 1u64
+    while mask < m {
+        mask = (mask << 1u64) | 1u64
+    }
+    mask.to_u8()
+}
+
+/// Generate a NanoID of `len` symbols from `alphabet` using `random_bytes` and unbiased
+/// power-of-two rejection sampling (zero modulo bias).
+///
+/// - Uses a zero-overhead ASCII byte fast path when `alphabet` is pure ASCII (`len <= 256`).
+/// - Supports arbitrary UTF-8 Unicode scalar alphabets (`<= 256` scalars) without ever splitting scalars.
+/// - Fails with `NanoIdError.NotEnoughBytes` if `random_bytes` is exhausted before `len` symbols are sampled.
+///   (For power-of-two alphabets such as `NANOID_ALPHABET_URL_SAFE`, every byte is accepted so `random_bytes.len == len` always suffices.)
+pub fn nanoid_from_bytes(alphabet: str, len: u64, random_bytes: [u8]) -> str fails { NanoIdError } {
+    let raw: [u8] = alphabet
+    if raw.len == 0u64 {
+        fail NanoIdError.EmptyAlphabet
+    }
+    let non_ascii: u64 = std.bytes.find_non_ascii(raw, 0u64, raw.len)
+    if non_ascii == raw.len {
+        let alpha_len: u64 = raw.len
+        if alpha_len > 256u64 {
+            fail NanoIdError.AlphabetTooLarge { len: alpha_len }
+        }
+        if len == 0u64 {
+            return ""
+        }
+        let mask: u8 = nanoid_mask(alpha_len)
+        let out: std.text.Builder = std.text.Builder.with_capacity(len)
+        let produced: u64 = 0u64
+        let i: u64 = 0u64
+        while produced < len && i < random_bytes.len {
+            let idx: u64 = (random_bytes[i] & mask).to_u64()
+            i += 1u64
+            if idx < alpha_len {
+                let c: u8 = raw[idx]
+                if c < 128u8 {
+                    out.push_byte(c)
+                }
+                produced += 1u64
+            }
+        }
+        if produced < len {
+            fail NanoIdError.NotEnoughBytes { needed: len, provided: random_bytes.len }
+        }
+        return out.finish()
+    }
+    // Unicode scalar fallback path (never traps on multi-byte UTF-8).
+    let scalars: Vec<std.text.Char> = Vec.new<std.text.Char>()
+    for cp in alphabet.chars() {
+        scalars.push(cp)
+    }
+    let alpha_len: u64 = scalars.len()
+    if alpha_len == 0u64 {
+        fail NanoIdError.EmptyAlphabet
+    }
+    if alpha_len > 256u64 {
+        fail NanoIdError.AlphabetTooLarge { len: alpha_len }
+    }
+    if len == 0u64 {
+        return ""
+    }
+    let mask: u8 = nanoid_mask(alpha_len)
+    let out: std.text.Builder = std.text.Builder.with_capacity(len)
+    let produced: u64 = 0u64
+    let i: u64 = 0u64
+    while produced < len && i < random_bytes.len {
+        let idx: u64 = (random_bytes[i] & mask).to_u64()
+        i += 1u64
+        if idx < alpha_len {
+            out.push_char(scalars[idx])
+            produced += 1u64
+        }
+    }
+    if produced < len {
+        fail NanoIdError.NotEnoughBytes { needed: len, provided: random_bytes.len }
+    }
+    out.finish()
+}
+
+/// Generate a URL-safe NanoID (`NANOID_ALPHABET_URL_SAFE`) of length `len` from `random_bytes`.
+/// Because the alphabet length is 64 (a power of two), `random_bytes.len >= len` is always sufficient.
+@inline
+pub fn nanoid_url_safe_from_bytes(len: u64, random_bytes: [u8]) -> str fails { NanoIdError } {
+    nanoid_from_bytes(NANOID_ALPHABET_URL_SAFE, len, random_bytes)?
+}
+
+/// Generate a NanoID of `len` symbols from `alphabet` drawing unbiased bytes from `rng`.
+pub fn nanoid_with_prng(mut rng: Xoroshiro128, alphabet: str, len: u64) -> str fails { NanoIdError } {
+    let raw: [u8] = alphabet
+    if raw.len == 0u64 {
+        fail NanoIdError.EmptyAlphabet
+    }
+    let non_ascii: u64 = std.bytes.find_non_ascii(raw, 0u64, raw.len)
+    if non_ascii == raw.len {
+        let alpha_len: u64 = raw.len
+        if alpha_len > 256u64 {
+            fail NanoIdError.AlphabetTooLarge { len: alpha_len }
+        }
+        if len == 0u64 {
+            return ""
+        }
+        let mask: u8 = nanoid_mask(alpha_len)
+        let out: std.text.Builder = std.text.Builder.with_capacity(len)
+        let produced: u64 = 0u64
+        while produced < len {
+            let word: u64 = rng.next_u64()
+            let shift: u64 = 0u64
+            while produced < len && shift < 64u64 {
+                let byte: u8 = ((word >> shift) & 0xffu64).to_u8()
+                shift += 8u64
+                let idx: u64 = (byte & mask).to_u64()
+                if idx < alpha_len {
+                    let c: u8 = raw[idx]
+                    if c < 128u8 {
+                        out.push_byte(c)
+                    }
+                    produced += 1u64
+                }
+            }
+        }
+        return out.finish()
+    }
+    let scalars: Vec<std.text.Char> = Vec.new<std.text.Char>()
+    for cp in alphabet.chars() {
+        scalars.push(cp)
+    }
+    let alpha_len: u64 = scalars.len()
+    if alpha_len == 0u64 {
+        fail NanoIdError.EmptyAlphabet
+    }
+    if alpha_len > 256u64 {
+        fail NanoIdError.AlphabetTooLarge { len: alpha_len }
+    }
+    if len == 0u64 {
+        return ""
+    }
+    let mask: u8 = nanoid_mask(alpha_len)
+    let out: std.text.Builder = std.text.Builder.with_capacity(len)
+    let produced: u64 = 0u64
+    while produced < len {
+        let word: u64 = rng.next_u64()
+        let shift: u64 = 0u64
+        while produced < len && shift < 64u64 {
+            let byte: u8 = ((word >> shift) & 0xffu64).to_u8()
+            shift += 8u64
+            let idx: u64 = (byte & mask).to_u64()
+            if idx < alpha_len {
+                out.push_char(scalars[idx])
+                produced += 1u64
+            }
+        }
+    }
+    out.finish()
+}
+
+/// Pure, deterministic (`caps: []`) NanoID generator backed by `Xoroshiro128`.
+@derive(Copy, Eq, Show)
+pub struct NanoIdGenerator {
+    priv rng: Xoroshiro128,
+}
+
+/// Create a `NanoIdGenerator` seeded with `seed`.
+pub fn NanoIdGenerator.seeded(seed: u64) -> NanoIdGenerator {
+    NanoIdGenerator { rng: Xoroshiro128.seeded(seed) }
+}
+
+/// Generate a default 21-character URL-safe NanoID.
+@inline
+pub fn NanoIdGenerator.next(mut g: NanoIdGenerator) -> str {
+    g.next_len(NANOID_DEFAULT_LEN)
+}
+
+/// Generate a URL-safe NanoID of `len` characters.
+pub fn NanoIdGenerator.next_len(mut g: NanoIdGenerator, len: u64) -> str {
+    let raw: [u8] = NANOID_ALPHABET_URL_SAFE
+    if len == 0u64 {
+        return ""
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(len)
+    let produced: u64 = 0u64
+    while produced < len {
+        let word: u64 = g.rng.next_u64()
+        let shift: u64 = 0u64
+        while produced < len && shift < 64u64 {
+            let idx: u64 = (word >> shift) & 63u64
+            shift += 8u64
+            let c: u8 = raw[idx]
+            if c < 128u8 {
+                out.push_byte(c)
+            }
+            produced += 1u64
+        }
+    }
+    out.finish()
+}
+
+/// Generate a NanoID of `len` symbols from a custom `alphabet`.
+@inline
+pub fn NanoIdGenerator.next_custom(mut g: NanoIdGenerator, alphabet: str, len: u64) -> str fails { NanoIdError } {
+    nanoid_with_prng(mut g.rng, alphabet, len)?
+}

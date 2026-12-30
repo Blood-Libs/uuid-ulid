@@ -1,0 +1,90 @@
+/// Error types for parsing, monotonic generation, clock checks, and NanoID construction.
+namespace uuid_ulid
+
+/// Errors returned while parsing textual or binary identifiers.
+@derive(Copy, Eq, Show)
+pub enum ParseError {
+    /// Input length did not match the expected format length.
+    InvalidLength { pub expected: u64, pub found: u64 },
+    /// An invalid character or byte was encountered at `at`.
+    InvalidChar { pub byte: u8, pub at: u64 },
+    /// Expected a hyphen `'-'` at byte offset `at`.
+    InvalidHyphen { pub at: u64 },
+    /// Expected a `urn:uuid:` prefix (case-insensitive ASCII).
+    InvalidPrefix,
+    /// Expected surrounding `'{'` and `'}'` braces.
+    InvalidBraces,
+    /// Decoded value exceeded the fixed bit width of the identifier type.
+    Overflow,
+}
+
+/// Format a `ParseError` as a human-readable diagnostic message.
+pub fn ParseError.format(e: ParseError) -> str {
+    match e {
+        .InvalidLength { expected, found } => "invalid identifier length: expected ${expected}, found ${found}",
+        .InvalidChar { byte, at } => "invalid character byte ${byte} at offset ${at}",
+        .InvalidHyphen { at } => "expected hyphen '-' at offset ${at}",
+        .InvalidPrefix => "invalid URN prefix (expected 'urn:uuid:')",
+        .InvalidBraces => "invalid braced UUID (expected '{...}')",
+        .Overflow => "decoded identifier value overflows target bit width",
+    }
+}
+
+/// Returned when incrementing a ULID's 80-bit random component would carry into the next millisecond.
+@derive(Copy, Eq, Show)
+pub struct UlidOverflow {
+    /// The timestamp in milliseconds that exhausted all 80 random bits.
+    pub timestamp_ms: u64,
+    /// The saturated next value (carried into `timestamp_ms + 1` with random = 0, or `Ulid.max()` if already max).
+    pub next_hi: u64,
+    /// Low 64 bits of the saturated next value.
+    pub next_lo: u64,
+}
+
+/// Format a `UlidOverflow` as a concise diagnostic message.
+pub fn UlidOverflow.format(e: UlidOverflow) -> str {
+    "ULID random component overflowed at timestamp ${e.timestamp_ms}ms"
+}
+
+/// Errors returned by time-based identifier constructors and Snowflake generators.
+@derive(Copy, Eq, Show)
+pub enum ClockError {
+    /// Supplied timestamp precedes the identifier epoch or previously emitted timestamp.
+    ClockMovedBackwards { pub last_ms: u64, pub now_ms: u64 },
+    /// Supplied timestamp exceeds the representable range for the configured bit layout.
+    TimestampOverflow { pub max_ms: u64, pub now_ms: u64 },
+    /// Per-millisecond sequence counter reached its maximum value; retry in the next millisecond.
+    SequenceOverflow,
+    /// Invalid generator bit-layout or worker ID configuration.
+    InvalidConfig,
+}
+
+/// Format a `ClockError` as a concise diagnostic message.
+pub fn ClockError.format(e: ClockError) -> str {
+    match e {
+        .ClockMovedBackwards { last_ms, now_ms } => "clock moved backwards: now=${now_ms} < last=${last_ms}",
+        .TimestampOverflow { max_ms, now_ms } => "timestamp ${now_ms} exceeds maximum ${max_ms}",
+        .SequenceOverflow => "per-millisecond sequence counter overflowed",
+        .InvalidConfig => "invalid identifier generator configuration",
+    }
+}
+
+/// Errors returned by NanoID generation functions.
+@derive(Copy, Eq, Show)
+pub enum NanoIdError {
+    /// Alphabet must contain at least one symbol.
+    EmptyAlphabet,
+    /// Alphabet exceeds the 256-symbol rejection-sampling bound.
+    AlphabetTooLarge { pub len: u64 },
+    /// Caller supplied fewer random bytes than required to sample `needed` characters without bias.
+    NotEnoughBytes { pub needed: u64, pub provided: u64 },
+}
+
+/// Format a `NanoIdError` as a concise diagnostic message.
+pub fn NanoIdError.format(e: NanoIdError) -> str {
+    match e {
+        .EmptyAlphabet => "NanoID alphabet must not be empty",
+        .AlphabetTooLarge { len } => "NanoID alphabet has ${len} symbols (maximum is 256)",
+        .NotEnoughBytes { needed, provided } => "insufficient random bytes for NanoID: needed ${needed} chars, provided ${provided} bytes",
+    }
+}
