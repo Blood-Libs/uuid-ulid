@@ -83,11 +83,16 @@ pub fn Ulid.from_bytes(bytes: [u8; 16]) -> Ulid {
 
 /// Return the 16 big-endian bytes of `u`.
 @inline
+@overflow(wrap)
 pub fn Ulid.to_bytes(u: Ulid) -> [u8; 16] {
-    let out: [u8; 16] = [0u8; 16]
-    store_u64_be(mut out, 0u64, u.hi)
-    store_u64_be(mut out, 8u64, u.lo)
-    out
+    let hi: u64 = u.hi
+    let lo: u64 = u.lo
+    [
+        (hi >> 56u64).to_u8(), (hi >> 48u64).to_u8(), (hi >> 40u64).to_u8(), (hi >> 32u64).to_u8(),
+        (hi >> 24u64).to_u8(), (hi >> 16u64).to_u8(), (hi >> 8u64).to_u8(), hi.to_u8(),
+        (lo >> 56u64).to_u8(), (lo >> 48u64).to_u8(), (lo >> 40u64).to_u8(), (lo >> 32u64).to_u8(),
+        (lo >> 24u64).to_u8(), (lo >> 16u64).to_u8(), (lo >> 8u64).to_u8(), lo.to_u8(),
+    ]
 }
 
 /// Construct a ULID from a 16-byte big-endian slice.
@@ -144,8 +149,12 @@ pub fn Ulid.is_max(u: Ulid) -> bool {
 /// Fails with `UlidOverflow` if all 80 random bits are already `1` (preventing silent carry into `timestamp_ms + 1`);
 /// `UlidOverflow` exposes `(next_hi, next_lo)` for callers that choose to advance into the next millisecond.
 @inline
+@overflow(wrap)
 pub fn Ulid.increment(u: Ulid) -> Ulid fails { UlidOverflow } {
-    if (u.hi & 0xffffu64) == 0xffffu64 && u.lo == std.u64.MAX {
+    if u.lo != std.u64.MAX {
+        return Ulid { hi: u.hi, lo: u.lo + 1u64 }
+    }
+    if (u.hi & 0xffffu64) == 0xffffu64 {
         if u.hi == std.u64.MAX {
             fail UlidOverflow {
                 timestamp_ms: u.timestamp_ms(),
@@ -159,81 +168,118 @@ pub fn Ulid.increment(u: Ulid) -> Ulid fails { UlidOverflow } {
             next_lo: 0u64,
         }
     }
-    if u.lo == std.u64.MAX {
-        Ulid { hi: u.hi + 1u64, lo: 0u64 }
-    } else {
-        Ulid { hi: u.hi, lo: u.lo + 1u64 }
-    }
+    Ulid { hi: u.hi + 1u64, lo: 0u64 }
 }
 
 /// Increment the 80-bit random component within the same millisecond, returning `.None` on overflow.
 @inline
+@overflow(wrap)
 pub fn Ulid.try_increment(u: Ulid) -> Option<Ulid> {
-    if (u.hi & 0xffffu64) == 0xffffu64 && u.lo == std.u64.MAX {
-        .None
-    } else if u.lo == std.u64.MAX {
-        .Some(Ulid { hi: u.hi + 1u64, lo: 0u64 })
-    } else {
-        .Some(Ulid { hi: u.hi, lo: u.lo + 1u64 })
+    if u.lo != std.u64.MAX {
+        return .Some(Ulid { hi: u.hi, lo: u.lo + 1u64 })
     }
+    if (u.hi & 0xffffu64) == 0xffffu64 {
+        return .None
+    }
+    .Some(Ulid { hi: u.hi + 1u64, lo: 0u64 })
 }
 
 // --- Crockford Base32 Encoding & Decoding ---
 
-/// Decode 26 Crockford Base32 bytes using `lut`, validating length, characters, and 128-bit overflow (`v0 <= 7`).
-@inline
-priv fn decode_ulid_with_lut(b: [u8], lut: [u8; 256]) -> Ulid fails { ParseError } {
-    if b.len != ULID_LEN {
-        fail ParseError.InvalidLength { expected: ULID_LEN, found: b.len }
-    }
-    let v: [u8; 26] = [0u8; 26]
+/// Cold exact-error locator for a failed normal-mode ULID parse (`InvalidChar` checked before `Overflow`).
+@cold
+priv fn ulid_parse_error_normal(b: [u8]) -> ParseError requires b.len == ULID_LEN {
     for i in 0u64..26u64 {
         let ch: u8 = b[i]
-        let dec: u8 = lut[ch.to_u64()]
-        if dec == LUT_INVALID {
-            fail ParseError.InvalidChar { byte: ch, at: i }
+        if CROCKFORD_DECODE[ch.to_u64()] == LUT_INVALID {
+            return ParseError.InvalidChar { byte: ch, at: i }
         }
-        v[i] = dec
     }
-    // 26 * 5 = 130 bits; top 2 bits of the first symbol must be 0 (`0..=7`, max char `'7'`).
-    if v[0] > 7u8 {
-        fail ParseError.Overflow
+    ParseError.Overflow
+}
+
+/// Cold exact-error locator for a failed strict-mode ULID parse (`InvalidChar` checked before `Overflow`).
+@cold
+priv fn ulid_parse_error_strict(b: [u8]) -> ParseError requires b.len == ULID_LEN {
+    for i in 0u64..26u64 {
+        let ch: u8 = b[i]
+        if CROCKFORD_DECODE_STRICT[ch.to_u64()] == LUT_INVALID {
+            return ParseError.InvalidChar { byte: ch, at: i }
+        }
     }
-    let hi: u64 = (v[0].to_u64() << 61u64)
-        | (v[1].to_u64() << 56u64)
-        | (v[2].to_u64() << 51u64)
-        | (v[3].to_u64() << 46u64)
-        | (v[4].to_u64() << 41u64)
-        | (v[5].to_u64() << 36u64)
-        | (v[6].to_u64() << 31u64)
-        | (v[7].to_u64() << 26u64)
-        | (v[8].to_u64() << 21u64)
-        | (v[9].to_u64() << 16u64)
-        | (v[10].to_u64() << 11u64)
-        | (v[11].to_u64() << 6u64)
-        | (v[12].to_u64() << 1u64)
-        | (v[13].to_u64() >> 4u64)
-    let lo: u64 = ((v[13].to_u64() & 0x0fu64) << 60u64)
-        | (v[14].to_u64() << 55u64)
-        | (v[15].to_u64() << 50u64)
-        | (v[16].to_u64() << 45u64)
-        | (v[17].to_u64() << 40u64)
-        | (v[18].to_u64() << 35u64)
-        | (v[19].to_u64() << 30u64)
-        | (v[20].to_u64() << 25u64)
-        | (v[21].to_u64() << 20u64)
-        | (v[22].to_u64() << 15u64)
-        | (v[23].to_u64() << 10u64)
-        | (v[24].to_u64() << 5u64)
-        | v[25].to_u64()
-    Ulid { hi, lo }
+    ParseError.Overflow
+}
+
+/// Combine 26 validated 5-bit Crockford digits (`d0 <= 7`, `d1..d25 <= 31`) into a 128-bit `Ulid`.
+@inline(always)
+@overflow(wrap)
+priv fn pack_ulid_digits(
+    d0: u8, d1: u8, d2: u8, d3: u8, d4: u8, d5: u8, d6: u8, d7: u8,
+    d8: u8, d9: u8, d10: u8, d11: u8, d12: u8, d13: u8, d14: u8, d15: u8,
+    d16: u8, d17: u8, d18: u8, d19: u8, d20: u8, d21: u8, d22: u8, d23: u8,
+    d24: u8, d25: u8,
+) -> Ulid {
+    let hi_a: u64 = (d0.to_u64() << 61u64) | (d1.to_u64() << 56u64) | (d2.to_u64() << 51u64) | (d3.to_u64() << 46u64)
+    let hi_b: u64 = (d4.to_u64() << 41u64) | (d5.to_u64() << 36u64) | (d6.to_u64() << 31u64) | (d7.to_u64() << 26u64)
+    let hi_c: u64 = (d8.to_u64() << 21u64) | (d9.to_u64() << 16u64) | (d10.to_u64() << 11u64) | (d11.to_u64() << 6u64)
+    let hi_d: u64 = (d12.to_u64() << 1u64) | (d13.to_u64() >> 4u64)
+
+    let lo_a: u64 = ((d13.to_u64() & 0x0fu64) << 60u64) | (d14.to_u64() << 55u64) | (d15.to_u64() << 50u64) | (d16.to_u64() << 45u64)
+    let lo_b: u64 = (d17.to_u64() << 40u64) | (d18.to_u64() << 35u64) | (d19.to_u64() << 30u64) | (d20.to_u64() << 25u64)
+    let lo_c: u64 = (d21.to_u64() << 20u64) | (d22.to_u64() << 15u64) | (d23.to_u64() << 10u64) | (d24.to_u64() << 5u64) | d25.to_u64()
+    Ulid { hi: (hi_a | hi_b) | (hi_c | hi_d), lo: (lo_a | lo_b) | lo_c }
 }
 
 /// Parse a 26-character Crockford Base32 ULID from ASCII bytes.
 /// Case-insensitive; decodes `I`/`i`/`L`/`l` -> `1` and `O`/`o` -> `0`; rejects `U`/`u` and 128-bit overflow (`> '7'`).
+/// Fully unrolled direct-const LUT reads with a single combined validation branch (zero stack table copy, zero allocs).
 @inline
+@overflow(wrap)
 pub fn Ulid.parse_ascii(b: [u8]) -> Ulid fails { ParseError } {
-    decode_ulid_with_lut(b, CROCKFORD_DECODE)?
+    if b.len != ULID_LEN {
+        fail ParseError.InvalidLength { expected: ULID_LEN, found: b.len }
+    }
+    let d0: u8 = CROCKFORD_DECODE[b[0].to_u64()]
+    let d1: u8 = CROCKFORD_DECODE[b[1].to_u64()]
+    let d2: u8 = CROCKFORD_DECODE[b[2].to_u64()]
+    let d3: u8 = CROCKFORD_DECODE[b[3].to_u64()]
+    let d4: u8 = CROCKFORD_DECODE[b[4].to_u64()]
+    let d5: u8 = CROCKFORD_DECODE[b[5].to_u64()]
+    let d6: u8 = CROCKFORD_DECODE[b[6].to_u64()]
+    let d7: u8 = CROCKFORD_DECODE[b[7].to_u64()]
+    let d8: u8 = CROCKFORD_DECODE[b[8].to_u64()]
+    let d9: u8 = CROCKFORD_DECODE[b[9].to_u64()]
+    let d10: u8 = CROCKFORD_DECODE[b[10].to_u64()]
+    let d11: u8 = CROCKFORD_DECODE[b[11].to_u64()]
+    let d12: u8 = CROCKFORD_DECODE[b[12].to_u64()]
+    let d13: u8 = CROCKFORD_DECODE[b[13].to_u64()]
+    let d14: u8 = CROCKFORD_DECODE[b[14].to_u64()]
+    let d15: u8 = CROCKFORD_DECODE[b[15].to_u64()]
+    let d16: u8 = CROCKFORD_DECODE[b[16].to_u64()]
+    let d17: u8 = CROCKFORD_DECODE[b[17].to_u64()]
+    let d18: u8 = CROCKFORD_DECODE[b[18].to_u64()]
+    let d19: u8 = CROCKFORD_DECODE[b[19].to_u64()]
+    let d20: u8 = CROCKFORD_DECODE[b[20].to_u64()]
+    let d21: u8 = CROCKFORD_DECODE[b[21].to_u64()]
+    let d22: u8 = CROCKFORD_DECODE[b[22].to_u64()]
+    let d23: u8 = CROCKFORD_DECODE[b[23].to_u64()]
+    let d24: u8 = CROCKFORD_DECODE[b[24].to_u64()]
+    let d25: u8 = CROCKFORD_DECODE[b[25].to_u64()]
+
+    // Any invalid byte yields 255 (bits 5..7 set); `d0 > 7` sets bits 5..6 in `d0 << 2`.
+    let bad: u8 = (d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7)
+        | (d8 | d9 | d10 | d11 | d12 | d13 | d14 | d15)
+        | (d16 | d17 | d18 | d19 | d20 | d21 | d22 | d23)
+        | (d24 | d25 | (d0 << 2u8))
+    if (bad & 0xe0u8) != 0u8 {
+        fail ulid_parse_error_normal(b)
+    }
+    pack_ulid_digits(
+        d0, d1, d2, d3, d4, d5, d6, d7,
+        d8, d9, d10, d11, d12, d13, d14, d15,
+        d16, d17, d18, d19, d20, d21, d22, d23,
+        d24, d25,
+    )
 }
 
 /// Parse a 26-character Crockford Base32 ULID string.
@@ -241,56 +287,132 @@ pub fn Ulid.parse_ascii(b: [u8]) -> Ulid fails { ParseError } {
 @inline
 pub fn Ulid.from_str(s: str) -> Ulid fails { ParseError } {
     let b: [u8] = s
-    decode_ulid_with_lut(b, CROCKFORD_DECODE)?
+    Ulid.parse_ascii(b)?
 }
 
 /// Parse a 26-character ULID string strictly requiring canonical Crockford symbols only
 /// (case-insensitive, rejecting `I`/`L`/`O`/`U`, matching `ulid-rs` strict mode).
 @inline
+@overflow(wrap)
 pub fn Ulid.from_str_strict(s: str) -> Ulid fails { ParseError } {
     let b: [u8] = s
-    decode_ulid_with_lut(b, CROCKFORD_DECODE_STRICT)?
+    if b.len != ULID_LEN {
+        fail ParseError.InvalidLength { expected: ULID_LEN, found: b.len }
+    }
+    let d0: u8 = CROCKFORD_DECODE_STRICT[b[0].to_u64()]
+    let d1: u8 = CROCKFORD_DECODE_STRICT[b[1].to_u64()]
+    let d2: u8 = CROCKFORD_DECODE_STRICT[b[2].to_u64()]
+    let d3: u8 = CROCKFORD_DECODE_STRICT[b[3].to_u64()]
+    let d4: u8 = CROCKFORD_DECODE_STRICT[b[4].to_u64()]
+    let d5: u8 = CROCKFORD_DECODE_STRICT[b[5].to_u64()]
+    let d6: u8 = CROCKFORD_DECODE_STRICT[b[6].to_u64()]
+    let d7: u8 = CROCKFORD_DECODE_STRICT[b[7].to_u64()]
+    let d8: u8 = CROCKFORD_DECODE_STRICT[b[8].to_u64()]
+    let d9: u8 = CROCKFORD_DECODE_STRICT[b[9].to_u64()]
+    let d10: u8 = CROCKFORD_DECODE_STRICT[b[10].to_u64()]
+    let d11: u8 = CROCKFORD_DECODE_STRICT[b[11].to_u64()]
+    let d12: u8 = CROCKFORD_DECODE_STRICT[b[12].to_u64()]
+    let d13: u8 = CROCKFORD_DECODE_STRICT[b[13].to_u64()]
+    let d14: u8 = CROCKFORD_DECODE_STRICT[b[14].to_u64()]
+    let d15: u8 = CROCKFORD_DECODE_STRICT[b[15].to_u64()]
+    let d16: u8 = CROCKFORD_DECODE_STRICT[b[16].to_u64()]
+    let d17: u8 = CROCKFORD_DECODE_STRICT[b[17].to_u64()]
+    let d18: u8 = CROCKFORD_DECODE_STRICT[b[18].to_u64()]
+    let d19: u8 = CROCKFORD_DECODE_STRICT[b[19].to_u64()]
+    let d20: u8 = CROCKFORD_DECODE_STRICT[b[20].to_u64()]
+    let d21: u8 = CROCKFORD_DECODE_STRICT[b[21].to_u64()]
+    let d22: u8 = CROCKFORD_DECODE_STRICT[b[22].to_u64()]
+    let d23: u8 = CROCKFORD_DECODE_STRICT[b[23].to_u64()]
+    let d24: u8 = CROCKFORD_DECODE_STRICT[b[24].to_u64()]
+    let d25: u8 = CROCKFORD_DECODE_STRICT[b[25].to_u64()]
+
+    let bad: u8 = (d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7)
+        | (d8 | d9 | d10 | d11 | d12 | d13 | d14 | d15)
+        | (d16 | d17 | d18 | d19 | d20 | d21 | d22 | d23)
+        | (d24 | d25 | (d0 << 2u8))
+    if (bad & 0xe0u8) != 0u8 {
+        fail ulid_parse_error_strict(b)
+    }
+    pack_ulid_digits(
+        d0, d1, d2, d3, d4, d5, d6, d7,
+        d8, d9, d10, d11, d12, d13, d14, d15,
+        d16, d17, d18, d19, d20, d21, d22, d23,
+        d24, d25,
+    )
 }
 
-/// Write `u` as 26 uppercase Crockford Base32 bytes directly into `out[0..26]` (zero allocations).
+/// Write `u` as 26 uppercase Crockford Base32 bytes directly into `out[0..26]` (zero allocations, 4 wide stores).
 @inline
+@overflow(wrap)
 pub fn Ulid.write_bytes(u: Ulid, mut out: [u8]) requires out.len >= ULID_LEN {
     let hi: u64 = u.hi
     let lo: u64 = u.lo
-    out[0] = CROCKFORD_ENCODE[(hi >> 61u64) & 31u64]
-    out[1] = CROCKFORD_ENCODE[(hi >> 56u64) & 31u64]
-    out[2] = CROCKFORD_ENCODE[(hi >> 51u64) & 31u64]
-    out[3] = CROCKFORD_ENCODE[(hi >> 46u64) & 31u64]
-    out[4] = CROCKFORD_ENCODE[(hi >> 41u64) & 31u64]
-    out[5] = CROCKFORD_ENCODE[(hi >> 36u64) & 31u64]
-    out[6] = CROCKFORD_ENCODE[(hi >> 31u64) & 31u64]
-    out[7] = CROCKFORD_ENCODE[(hi >> 26u64) & 31u64]
-    out[8] = CROCKFORD_ENCODE[(hi >> 21u64) & 31u64]
-    out[9] = CROCKFORD_ENCODE[(hi >> 16u64) & 31u64]
-    out[10] = CROCKFORD_ENCODE[(hi >> 11u64) & 31u64]
-    out[11] = CROCKFORD_ENCODE[(hi >> 6u64) & 31u64]
-    out[12] = CROCKFORD_ENCODE[(hi >> 1u64) & 31u64]
-    out[13] = CROCKFORD_ENCODE[((hi & 1u64) << 4u64) | (lo >> 60u64)]
-    out[14] = CROCKFORD_ENCODE[(lo >> 55u64) & 31u64]
-    out[15] = CROCKFORD_ENCODE[(lo >> 50u64) & 31u64]
-    out[16] = CROCKFORD_ENCODE[(lo >> 45u64) & 31u64]
-    out[17] = CROCKFORD_ENCODE[(lo >> 40u64) & 31u64]
-    out[18] = CROCKFORD_ENCODE[(lo >> 35u64) & 31u64]
-    out[19] = CROCKFORD_ENCODE[(lo >> 30u64) & 31u64]
-    out[20] = CROCKFORD_ENCODE[(lo >> 25u64) & 31u64]
-    out[21] = CROCKFORD_ENCODE[(lo >> 20u64) & 31u64]
-    out[22] = CROCKFORD_ENCODE[(lo >> 15u64) & 31u64]
-    out[23] = CROCKFORD_ENCODE[(lo >> 10u64) & 31u64]
-    out[24] = CROCKFORD_ENCODE[(lo >> 5u64) & 31u64]
-    out[25] = CROCKFORD_ENCODE[lo & 31u64]
+    let w0: u64 = CROCKFORD_ENCODE[hi >> 61u64].to_u64()
+        | (CROCKFORD_ENCODE[(hi >> 56u64) & 31u64].to_u64() << 8u64)
+        | (CROCKFORD_ENCODE[(hi >> 51u64) & 31u64].to_u64() << 16u64)
+        | (CROCKFORD_ENCODE[(hi >> 46u64) & 31u64].to_u64() << 24u64)
+        | (CROCKFORD_ENCODE[(hi >> 41u64) & 31u64].to_u64() << 32u64)
+        | (CROCKFORD_ENCODE[(hi >> 36u64) & 31u64].to_u64() << 40u64)
+        | (CROCKFORD_ENCODE[(hi >> 31u64) & 31u64].to_u64() << 48u64)
+        | (CROCKFORD_ENCODE[(hi >> 26u64) & 31u64].to_u64() << 56u64)
+    let w1: u64 = CROCKFORD_ENCODE[(hi >> 21u64) & 31u64].to_u64()
+        | (CROCKFORD_ENCODE[(hi >> 16u64) & 31u64].to_u64() << 8u64)
+        | (CROCKFORD_ENCODE[(hi >> 11u64) & 31u64].to_u64() << 16u64)
+        | (CROCKFORD_ENCODE[(hi >> 6u64) & 31u64].to_u64() << 24u64)
+        | (CROCKFORD_ENCODE[(hi >> 1u64) & 31u64].to_u64() << 32u64)
+        | (CROCKFORD_ENCODE[((hi & 1u64) << 4u64) | (lo >> 60u64)].to_u64() << 40u64)
+        | (CROCKFORD_ENCODE[(lo >> 55u64) & 31u64].to_u64() << 48u64)
+        | (CROCKFORD_ENCODE[(lo >> 50u64) & 31u64].to_u64() << 56u64)
+    let w2: u64 = CROCKFORD_ENCODE[(lo >> 45u64) & 31u64].to_u64()
+        | (CROCKFORD_ENCODE[(lo >> 40u64) & 31u64].to_u64() << 8u64)
+        | (CROCKFORD_ENCODE[(lo >> 35u64) & 31u64].to_u64() << 16u64)
+        | (CROCKFORD_ENCODE[(lo >> 30u64) & 31u64].to_u64() << 24u64)
+        | (CROCKFORD_ENCODE[(lo >> 25u64) & 31u64].to_u64() << 32u64)
+        | (CROCKFORD_ENCODE[(lo >> 20u64) & 31u64].to_u64() << 40u64)
+        | (CROCKFORD_ENCODE[(lo >> 15u64) & 31u64].to_u64() << 48u64)
+        | (CROCKFORD_ENCODE[(lo >> 10u64) & 31u64].to_u64() << 56u64)
+    let w3: u16 = CROCKFORD_ENCODE[(lo >> 5u64) & 31u64].to_u16()
+        | (CROCKFORD_ENCODE[lo & 31u64].to_u16() << 8u16)
+    std.bytes.store_u64_le_slice(mut out, 0u64, w0)
+    std.bytes.store_u64_le_slice(mut out, 8u64, w1)
+    std.bytes.store_u64_le_slice(mut out, 16u64, w2)
+    std.bytes.store_u16_le_slice(mut out, 24u64, w3)
 }
 
 /// Encode `u` as a stack-allocated `[u8; 26]` uppercase Crockford Base32 byte array (zero heap allocations).
 @inline
+@overflow(wrap)
 pub fn Ulid.encode_bytes(u: Ulid) -> [u8; 26] {
-    let out: [u8; 26] = [0u8; 26]
-    u.write_bytes(mut out)
-    out
+    let hi: u64 = u.hi
+    let lo: u64 = u.lo
+    [
+        CROCKFORD_ENCODE[hi >> 61u64],
+        CROCKFORD_ENCODE[(hi >> 56u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 51u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 46u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 41u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 36u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 31u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 26u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 21u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 16u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 11u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 6u64) & 31u64],
+        CROCKFORD_ENCODE[(hi >> 1u64) & 31u64],
+        CROCKFORD_ENCODE[((hi & 1u64) << 4u64) | (lo >> 60u64)],
+        CROCKFORD_ENCODE[(lo >> 55u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 50u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 45u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 40u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 35u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 30u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 25u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 20u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 15u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 10u64) & 31u64],
+        CROCKFORD_ENCODE[(lo >> 5u64) & 31u64],
+        CROCKFORD_ENCODE[lo & 31u64],
+    ]
 }
 
 /// Append the 26-character uppercase Crockford Base32 string of `u` into `out` (`std.text.Builder`).

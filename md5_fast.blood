@@ -1,0 +1,198 @@
+/// Zero-allocation streaming RFC 1321 MD5 compressor specialized for RFC 9562 UUIDv3 (`namespace || name`).
+/// Eliminates temporary `Vec<u8>` heap allocations for names of any length, avoids redundant buffer copies,
+/// pre-loads the 16 block words into registers once per 64-byte block, and skips secret zeroization since
+/// UUIDv3 inputs are public identifiers.
+namespace uuid_ulid
+
+priv const MD5_IV0: u32 = 0x6745_2301u32
+priv const MD5_IV1: u32 = 0xefcd_ab89u32
+priv const MD5_IV2: u32 = 0x98ba_dcfeu32
+priv const MD5_IV3: u32 = 0x1032_5476u32
+
+// Freeze `a + x + k` ahead of `b`'s dependency chain so LLVM does not reassociate `+ k` onto the serial path.
+@inline(always) @overflow(wrap)
+priv fn md5_f(a: u32, b: u32, c: u32, d: u32, x: u32, k: u32, s: u32) -> u32 {
+    b + ((a + x + k).black_box() + (d ^ (b & (c ^ d)))).rotate_left(s)
+}
+
+@inline(always) @overflow(wrap)
+priv fn md5_g(a: u32, b: u32, c: u32, d: u32, x: u32, k: u32, s: u32) -> u32 {
+    b + ((a + x + k).black_box() + ((b & d) | (c & ~d))).rotate_left(s)
+}
+
+@inline(always) @overflow(wrap)
+priv fn md5_h(a: u32, b: u32, c: u32, d: u32, x: u32, k: u32, s: u32) -> u32 {
+    b + ((a + x + k).black_box() + (b ^ (c ^ d))).rotate_left(s)
+}
+
+@inline(always) @overflow(wrap)
+priv fn md5_i(a: u32, b: u32, c: u32, d: u32, x: u32, k: u32, s: u32) -> u32 {
+    b + ((a + x + k).black_box() + (c ^ (b | ~d))).rotate_left(s)
+}
+
+/// Compress a single 64-byte little-endian MD5 block into `h`, loading each of the 16 words once.
+@overflow(wrap)
+priv fn md5_compress_block(mut h: [u32; 4], m: [u8], off: u64) requires off <= m.len && m.len - off >= 64u64 {
+    let w0: u32 = std.bytes.load_u32_le(m, off)
+    let w1: u32 = std.bytes.load_u32_le(m, off + 4u64)
+    let w2: u32 = std.bytes.load_u32_le(m, off + 8u64)
+    let w3: u32 = std.bytes.load_u32_le(m, off + 12u64)
+    let w4: u32 = std.bytes.load_u32_le(m, off + 16u64)
+    let w5: u32 = std.bytes.load_u32_le(m, off + 20u64)
+    let w6: u32 = std.bytes.load_u32_le(m, off + 24u64)
+    let w7: u32 = std.bytes.load_u32_le(m, off + 28u64)
+    let w8: u32 = std.bytes.load_u32_le(m, off + 32u64)
+    let w9: u32 = std.bytes.load_u32_le(m, off + 36u64)
+    let w10: u32 = std.bytes.load_u32_le(m, off + 40u64)
+    let w11: u32 = std.bytes.load_u32_le(m, off + 44u64)
+    let w12: u32 = std.bytes.load_u32_le(m, off + 48u64)
+    let w13: u32 = std.bytes.load_u32_le(m, off + 52u64)
+    let w14: u32 = std.bytes.load_u32_le(m, off + 56u64)
+    let w15: u32 = std.bytes.load_u32_le(m, off + 60u64)
+
+    let a: u32 = h[0]
+    let b: u32 = h[1]
+    let c: u32 = h[2]
+    let d: u32 = h[3]
+
+    // Round 1
+    a = md5_f(a, b, c, d, w0,  0xd76a_a478u32, 7u32)
+    d = md5_f(d, a, b, c, w1,  0xe8c7_b756u32, 12u32)
+    c = md5_f(c, d, a, b, w2,  0x2420_70dbu32, 17u32)
+    b = md5_f(b, c, d, a, w3,  0xc1bd_ceeeu32, 22u32)
+    a = md5_f(a, b, c, d, w4,  0xf57c_0fafu32, 7u32)
+    d = md5_f(d, a, b, c, w5,  0x4787_c62au32, 12u32)
+    c = md5_f(c, d, a, b, w6,  0xa830_4613u32, 17u32)
+    b = md5_f(b, c, d, a, w7,  0xfd46_9501u32, 22u32)
+    a = md5_f(a, b, c, d, w8,  0x6980_98d8u32, 7u32)
+    d = md5_f(d, a, b, c, w9,  0x8b44_f7afu32, 12u32)
+    c = md5_f(c, d, a, b, w10, 0xffff_5bb1u32, 17u32)
+    b = md5_f(b, c, d, a, w11, 0x895c_d7beu32, 22u32)
+    a = md5_f(a, b, c, d, w12, 0x6b90_1122u32, 7u32)
+    d = md5_f(d, a, b, c, w13, 0xfd98_7193u32, 12u32)
+    c = md5_f(c, d, a, b, w14, 0xa679_438eu32, 17u32)
+    b = md5_f(b, c, d, a, w15, 0x49b4_0821u32, 22u32)
+
+    // Round 2
+    a = md5_g(a, b, c, d, w1,  0xf61e_2562u32, 5u32)
+    d = md5_g(d, a, b, c, w6,  0xc040_b340u32, 9u32)
+    c = md5_g(c, d, a, b, w11, 0x265e_5a51u32, 14u32)
+    b = md5_g(b, c, d, a, w0,  0xe9b6_c7aau32, 20u32)
+    a = md5_g(a, b, c, d, w5,  0xd62f_105du32, 5u32)
+    d = md5_g(d, a, b, c, w10, 0x0244_1453u32, 9u32)
+    c = md5_g(c, d, a, b, w15, 0xd8a1_e681u32, 14u32)
+    b = md5_g(b, c, d, a, w4,  0xe7d3_fbc8u32, 20u32)
+    a = md5_g(a, b, c, d, w9,  0x21e1_cde6u32, 5u32)
+    d = md5_g(d, a, b, c, w14, 0xc337_07d6u32, 9u32)
+    c = md5_g(c, d, a, b, w3,  0xf4d5_0d87u32, 14u32)
+    b = md5_g(b, c, d, a, w8,  0x455a_14edu32, 20u32)
+    a = md5_g(a, b, c, d, w13, 0xa9e3_e905u32, 5u32)
+    d = md5_g(d, a, b, c, w2,  0xfcef_a3f8u32, 9u32)
+    c = md5_g(c, d, a, b, w7,  0x676f_02d9u32, 14u32)
+    b = md5_g(b, c, d, a, w12, 0x8d2a_4c8au32, 20u32)
+
+    // Round 3
+    a = md5_h(a, b, c, d, w5,  0xfffa_3942u32, 4u32)
+    d = md5_h(d, a, b, c, w8,  0x8771_f681u32, 11u32)
+    c = md5_h(c, d, a, b, w11, 0x6d9d_6122u32, 16u32)
+    b = md5_h(b, c, d, a, w14, 0xfde5_380cu32, 23u32)
+    a = md5_h(a, b, c, d, w1,  0xa4be_ea44u32, 4u32)
+    d = md5_h(d, a, b, c, w4,  0x4bde_cfa9u32, 11u32)
+    c = md5_h(c, d, a, b, w7,  0xf6bb_4b60u32, 16u32)
+    b = md5_h(b, c, d, a, w10, 0xbebf_bc70u32, 23u32)
+    a = md5_h(a, b, c, d, w13, 0x289b_7ec6u32, 4u32)
+    d = md5_h(d, a, b, c, w0,  0xeaa1_27fau32, 11u32)
+    c = md5_h(c, d, a, b, w3,  0xd4ef_3085u32, 16u32)
+    b = md5_h(b, c, d, a, w6,  0x0488_1d05u32, 23u32)
+    a = md5_h(a, b, c, d, w9,  0xd9d4_d039u32, 4u32)
+    d = md5_h(d, a, b, c, w12, 0xe6db_99e5u32, 11u32)
+    c = md5_h(c, d, a, b, w15, 0x1fa2_7cf8u32, 16u32)
+    b = md5_h(b, c, d, a, w2,  0xc4ac_5665u32, 23u32)
+
+    // Round 4
+    a = md5_i(a, b, c, d, w0,  0xf429_2244u32, 6u32)
+    d = md5_i(d, a, b, c, w7,  0x432a_ff97u32, 10u32)
+    c = md5_i(c, d, a, b, w14, 0xab94_23a7u32, 15u32)
+    b = md5_i(b, c, d, a, w5,  0xfc93_a039u32, 21u32)
+    a = md5_i(a, b, c, d, w12, 0x655b_59c3u32, 6u32)
+    d = md5_i(d, a, b, c, w3,  0x8f0c_cc92u32, 10u32)
+    c = md5_i(c, d, a, b, w10, 0xffef_f47du32, 15u32)
+    b = md5_i(b, c, d, a, w1,  0x8584_5dd1u32, 21u32)
+    a = md5_i(a, b, c, d, w8,  0x6fa8_7e4fu32, 6u32)
+    d = md5_i(d, a, b, c, w15, 0xfe2c_e6e0u32, 10u32)
+    c = md5_i(c, d, a, b, w6,  0xa301_4314u32, 15u32)
+    b = md5_i(b, c, d, a, w13, 0x4e08_11a1u32, 21u32)
+    a = md5_i(a, b, c, d, w4,  0xf753_7e82u32, 6u32)
+    d = md5_i(d, a, b, c, w11, 0xbd3a_f235u32, 10u32)
+    c = md5_i(c, d, a, b, w2,  0x2ad7_d2bbu32, 15u32)
+    b = md5_i(b, c, d, a, w9,  0xeb86_d391u32, 21u32)
+
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+}
+
+/// Zero a 64-byte stack block using two 32-byte SIMD stores.
+@inline(always)
+priv fn zero_block64(mut blk: [u8; 64]) {
+    let z: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    std.simd.u8x32.store(z, mut blk, 0u64)
+    std.simd.u8x32.store(z, mut blk, 32u64)
+}
+
+/// Compute RFC 9562 UUIDv3 (`MD5(namespace || name)`) with strictly zero heap allocations for any `name.len`.
+@overflow(wrap)
+priv fn md5_uuid_v3(ns_hi: u64, ns_lo: u64, name: [u8]) -> Uuid {
+    let h: [u32; 4] = [MD5_IV0, MD5_IV1, MD5_IV2, MD5_IV3]
+    let n: u64 = name.len
+    let total: u64 = 16u64 + n
+    let bit_len: u64 = total * 8u64
+    let blk: [u8; 64] = [0u8; 64]
+
+    store_u64_be(mut blk, 0u64, ns_hi)
+    store_u64_be(mut blk, 8u64, ns_lo)
+
+    if n < 40u64 {
+        // Single-block fast path (`16 + n < 56`).
+        copy_bytes_fast(mut blk, 16u64, name, 0u64, n)
+        blk[total] = 0x80u8
+        std.bytes.store_u64_le_slice(mut blk, 56u64, bit_len)
+        md5_compress_block(mut h, blk, 0u64)
+    } else if n < 48u64 {
+        // Two-block boundary (`56 <= 16 + n < 64`): 0x80 fits in block 0, bit_len goes in block 1.
+        copy_bytes_fast(mut blk, 16u64, name, 0u64, n)
+        blk[total] = 0x80u8
+        md5_compress_block(mut h, blk, 0u64)
+        zero_block64(mut blk)
+        std.bytes.store_u64_le_slice(mut blk, 56u64, bit_len)
+        md5_compress_block(mut h, blk, 0u64)
+    } else {
+        // Block 0: 16B namespace + first 48B of name.
+        copy_bytes_fast(mut blk, 16u64, name, 0u64, 48u64)
+        md5_compress_block(mut h, blk, 0u64)
+
+        // Stream full 64-byte middle blocks directly from `name` (zero copy).
+        let at: u64 = 48u64
+        while at + 64u64 <= n {
+            md5_compress_block(mut h, name, at)
+            at = at + 64u64
+        }
+
+        // Final 1 or 2 padded tail blocks (`n - at < 64` after the loop; `& 63` proves the bound).
+        let rem: u64 = (n - at) & 63u64
+        zero_block64(mut blk)
+        copy_bytes_fast(mut blk, 0u64, name, at, rem)
+        blk[rem] = 0x80u8
+        if rem >= 56u64 {
+            md5_compress_block(mut h, blk, 0u64)
+            zero_block64(mut blk)
+        }
+        std.bytes.store_u64_le_slice(mut blk, 56u64, bit_len)
+        md5_compress_block(mut h, blk, 0u64)
+    }
+
+    let hi: u64 = (h[0].swap_bytes().to_u64() << 32u64) | h[1].swap_bytes().to_u64()
+    let lo: u64 = (h[2].swap_bytes().to_u64() << 32u64) | h[3].swap_bytes().to_u64()
+    stamp_version_variant(hi, lo, 3u64)
+}

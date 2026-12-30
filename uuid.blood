@@ -136,11 +136,16 @@ pub fn Uuid.from_bytes(bytes: [u8; 16]) -> Uuid {
 
 /// Return the 16 big-endian bytes of `u`.
 @inline
+@overflow(wrap)
 pub fn Uuid.to_bytes(u: Uuid) -> [u8; 16] {
-    let out: [u8; 16] = [0u8; 16]
-    store_u64_be(mut out, 0u64, u.hi)
-    store_u64_be(mut out, 8u64, u.lo)
-    out
+    let hi: u64 = u.hi
+    let lo: u64 = u.lo
+    [
+        (hi >> 56u64).to_u8(), (hi >> 48u64).to_u8(), (hi >> 40u64).to_u8(), (hi >> 32u64).to_u8(),
+        (hi >> 24u64).to_u8(), (hi >> 16u64).to_u8(), (hi >> 8u64).to_u8(), hi.to_u8(),
+        (lo >> 56u64).to_u8(), (lo >> 48u64).to_u8(), (lo >> 40u64).to_u8(), (lo >> 32u64).to_u8(),
+        (lo >> 24u64).to_u8(), (lo >> 16u64).to_u8(), (lo >> 8u64).to_u8(), lo.to_u8(),
+    ]
 }
 
 /// Construct a UUID from a 16-byte big-endian slice.
@@ -299,21 +304,10 @@ pub fn Uuid.v1_from_unix(seconds: u64, subsec_nanos: u32, clock_seq: u16, node: 
 }
 
 /// Build a Version 3 name-based UUID using RFC 1321 MD5 over `namespace || name` (RFC 9562 §5.3).
-/// Uses a zero-heap stack path for names up to 48 bytes.
+/// Zero heap allocations for any `name` length via streaming single/multi-block MD5.
+@inline
 pub fn Uuid.v3(namespace_id: Uuid, name: [u8]) -> Uuid {
-    let ns_bytes: [u8; 16] = namespace_id.to_bytes()
-    let digest: [u8; 16] = if name.len <= 48u64 {
-        let buf: [u8; 64] = [0u8; 64]
-        for i in 0u64..16u64 { buf[i] = ns_bytes[i] }
-        for i in 0u64..name.len { buf[16u64 + i] = name[i] }
-        std.crypto.md5(buf[0u64..16u64 + name.len])
-    } else {
-        let buf: Vec<u8> = Vec.with_capacity<u8>(16u64 + name.len)
-        for i in 0u64..16u64 { buf.push(ns_bytes[i]) }
-        for i in 0u64..name.len { buf.push(name[i]) }
-        std.crypto.md5(buf.view_of())
-    }
-    stamp_version_variant(load_u64_be(digest, 0u64), load_u64_be(digest, 8u64), 3u64)
+    md5_uuid_v3(namespace_id.hi, namespace_id.lo, name)
 }
 
 /// Build a Version 3 name-based UUID from a UTF-8 `str` name.
@@ -336,13 +330,24 @@ pub fn Uuid.v4_from_u128(hi: u64, lo: u64) -> Uuid {
 }
 
 /// Build a Version 5 name-based UUID using FIPS 180-4 SHA-1 over `namespace || name` (RFC 9562 §5.5).
-/// Zero heap allocations for any `name` length via streaming `std.crypto.Sha1`.
+/// Zero heap allocations for any `name` length. Uses one-shot `std.crypto.sha1_into` for names up to
+/// 112 bytes (batching 2-block messages into a single SHA-NI / 2-block SIMD call) and streaming `Sha1` above.
+@overflow(wrap)
 pub fn Uuid.v5(namespace_id: Uuid, name: [u8]) -> Uuid {
-    let ns_bytes: [u8; 16] = namespace_id.to_bytes()
-    let hasher: std.crypto.Sha1 = std.crypto.Sha1.new()
-    hasher.update(ns_bytes)
-    hasher.update(name)
-    let digest: [u8; 20] = hasher.finish()
+    let digest: [u8; 20] = [0u8; 20]
+    if name.len <= 112u64 {
+        let buf: [u8; 128] = [0u8; 128]
+        store_u64_be(mut buf, 0u64, namespace_id.hi)
+        store_u64_be(mut buf, 8u64, namespace_id.lo)
+        copy_bytes_fast(mut buf, 16u64, name, 0u64, name.len)
+        std.crypto.sha1_into(buf[0u64..16u64 + name.len], mut digest)
+    } else {
+        let ns_bytes: [u8; 16] = namespace_id.to_bytes()
+        let hasher: std.crypto.Sha1 = std.crypto.Sha1.new()
+        hasher.update(ns_bytes)
+        hasher.update(name)
+        hasher.finish_into_wipe(mut digest)
+    }
     stamp_version_variant(load_u64_be(digest, 0u64), load_u64_be(digest, 8u64), 5u64)
 }
 
@@ -577,71 +582,116 @@ pub fn Uuid.node_id(u: Uuid) -> Option<[u8; 6]> {
     }
 }
 
-// --- Zero-alloc LUT Parsing ---
+// --- Zero-alloc SIMD + LUT Parsing ---
 
-/// Decode `count` hex nibbles starting at `b[off..off + count]` (each validated against `HEX_DECODE`),
-/// shifting them big-endian into `acc`. Returns `acc` or fails `ParseError.InvalidChar`.
-@inline
-priv fn parse_hex_chunk(b: [u8], off: u64, count: u64, base_offset: u64) -> u64
-    fails { ParseError }
-    requires off + count <= b.len && count <= 16u64
-{
-    let acc: u64 = 0u64
-    for i in 0u64..count {
-        let ch: u8 = b[off + i]
-        let v: u8 = HEX_DECODE[ch.to_u64()]
-        if v == LUT_INVALID {
-            fail ParseError.InvalidChar { byte: ch, at: base_offset + off + i }
+/// Cold exact-error locator for a failed 32-byte simple hex UUID parse.
+@cold
+@overflow(wrap)
+priv fn parse_simple_error(b: [u8], base_offset: u64) -> ParseError requires b.len == 32u64 {
+    for i in 0u64..32u64 {
+        let ch: u8 = b[i]
+        if HEX_DECODE[ch.to_u64()] == LUT_INVALID {
+            return ParseError.InvalidChar { byte: ch, at: base_offset + i }
         }
-        acc = (acc << 4u64) | v.to_u64()
     }
-    acc
+    ParseError.InvalidChar { byte: b[0], at: base_offset }
 }
 
-/// Parse 32 contiguous hex ASCII bytes into a `Uuid`.
+/// Cold exact-error locator for a failed 36-byte hyphenated UUID parse.
+/// Preserves exact precedence: hyphen positions `(8, 13, 18, 23)` are checked before hex characters.
+@cold
+@overflow(wrap)
+priv fn parse_hyphenated_error(b: [u8], base_offset: u64) -> ParseError requires b.len == 36u64 {
+    if b[8] != 45u8 { return ParseError.InvalidHyphen { at: base_offset + 8u64 } }
+    if b[13] != 45u8 { return ParseError.InvalidHyphen { at: base_offset + 13u64 } }
+    if b[18] != 45u8 { return ParseError.InvalidHyphen { at: base_offset + 18u64 } }
+    if b[23] != 45u8 { return ParseError.InvalidHyphen { at: base_offset + 23u64 } }
+    for i in 0u64..36u64 {
+        if i != 8u64 && i != 13u64 && i != 18u64 && i != 23u64 {
+            let ch: u8 = b[i]
+            if HEX_DECODE[ch.to_u64()] == LUT_INVALID {
+                return ParseError.InvalidChar { byte: ch, at: base_offset + i }
+            }
+        }
+    }
+    ParseError.InvalidChar { byte: b[0], at: base_offset }
+}
+
+/// Pack 32 validated ASCII hex nibbles `d` (`'0'..'9'` -> `0..9`) and `l` (`'a'..'f'`/`'A'..'F'` -> `0..5`)
+/// into big-endian `(hi, lo)` 64-bit UUID words using SIMD nibble packing and byte reversal.
+@inline(always)
+@overflow(wrap)
+priv fn pack_hex32_to_uuid(d: simd<u8, 32>, l: simd<u8, 32>) -> Uuid {
+    let nib: simd<u8, 32> = std.simd.u8x32.min(d, std.simd.u8x32.sat_add(l, std.simd.u8x32.splat(10u8)))
+    let w: simd<u16, 16> = u8x32_to_u16x16(nib)
+    let p: simd<u8, 32> = u16x16_to_u8x32(
+        (w << std.simd.u16x16.splat(4u16)) | (w >> std.simd.u16x16.splat(8u16)),
+    )
+    let rev: simd<u8, 32> = std.simd.u8x32.swizzle(p, std.simd.u8x32.from_array(UUID_PACK_SHUF))
+    let out: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(rev, mut out, 0u64)
+    Uuid {
+        hi: std.bytes.load_u64_le(out, 0u64),
+        lo: std.bytes.load_u64_le(out, 16u64),
+    }
+}
+
+/// Parse 32 contiguous hex ASCII bytes into a `Uuid` via 32-lane SIMD validation and nibble packing.
 @inline
+@overflow(wrap)
 priv fn parse_simple_bytes(b: [u8], base_offset: u64) -> Uuid fails { ParseError } {
     if b.len != 32u64 {
         fail ParseError.InvalidLength { expected: 32u64, found: b.len }
     }
-    let hi: u64 = parse_hex_chunk(b, 0u64, 16u64, base_offset)?
-    let lo: u64 = parse_hex_chunk(b, 16u64, 16u64, base_offset)?
-    Uuid { hi, lo }
+    let v: simd<u8, 32> = std.simd.u8x32.load(b, 0u64)
+    let d: simd<u8, 32> = v + std.simd.u8x32.splat(208u8)
+    let l: simd<u8, 32> = (d | std.simd.u8x32.splat(32u8)) + std.simd.u8x32.splat(207u8)
+    let err: simd<u8, 32> = std.simd.u8x32.min(
+        std.simd.u8x32.sat_sub(d, std.simd.u8x32.splat(9u8)),
+        std.simd.u8x32.sat_sub(l, std.simd.u8x32.splat(5u8)),
+    )
+    let ok: u32 = (err == std.simd.u8x32.splat(0u8)).bitmask()
+    if ok != 0xffff_ffffu32 {
+        fail parse_simple_error(b, base_offset)
+    }
+    pack_hex32_to_uuid(d, l)
 }
 
-/// Parse a canonical 36-byte hyphenated UUID (`8-4-4-4-12`, case-insensitive ASCII).
+/// Parse a canonical 36-byte hyphenated UUID (`8-4-4-4-12`, case-insensitive ASCII) via SIMD `u8x32`.
 @inline
+@overflow(wrap)
 priv fn parse_hyphenated_bytes(b: [u8], base_offset: u64) -> Uuid fails { ParseError } {
     if b.len != 36u64 {
         fail ParseError.InvalidLength { expected: 36u64, found: b.len }
     }
-    if b[8] != 45u8 { fail ParseError.InvalidHyphen { at: base_offset + 8u64 } }
-    if b[13] != 45u8 { fail ParseError.InvalidHyphen { at: base_offset + 13u64 } }
-    if b[18] != 45u8 { fail ParseError.InvalidHyphen { at: base_offset + 18u64 } }
-    if b[23] != 45u8 { fail ParseError.InvalidHyphen { at: base_offset + 23u64 } }
-    let g0: u64 = parse_hex_chunk(b, 0u64, 8u64, base_offset)?
-    let g1: u64 = parse_hex_chunk(b, 9u64, 4u64, base_offset)?
-    let g2: u64 = parse_hex_chunk(b, 14u64, 4u64, base_offset)?
-    let g3: u64 = parse_hex_chunk(b, 19u64, 4u64, base_offset)?
-    let g4: u64 = parse_hex_chunk(b, 24u64, 12u64, base_offset)?
-    Uuid {
-        hi: (g0 << 32u64) | (g1 << 16u64) | g2,
-        lo: (g3 << 48u64) | g4,
+    let w0: simd<u8, 16> = std.simd.u8x16.load(b, 0u64)
+    let w2: simd<u8, 16> = std.simd.u8x16.load(b, 20u64)
+    let s0: simd<u8, 16> = std.simd.u8x16.swizzle(w0, std.simd.u8x16.from_array(UUID_PARSE_SHUF0))
+    let tmp: [u8; 32] = [0u8; 32]
+    std.simd.u8x16.store(s0, mut tmp, 0u64)
+    std.bytes.store_u32_le_slice(mut tmp, 12u64, std.bytes.load_u32_le(b, 14u64))
+    std.simd.u8x16.store(w2, mut tmp, 16u64)
+    std.bytes.store_u32_le_slice(mut tmp, 16u64, std.bytes.load_u32_le(b, 19u64))
+    let v: simd<u8, 32> = std.simd.u8x32.load(tmp[0u64..32u64], 0u64)
+    let d: simd<u8, 32> = v + std.simd.u8x32.splat(208u8)
+    let l: simd<u8, 32> = (d | std.simd.u8x32.splat(32u8)) + std.simd.u8x32.splat(207u8)
+    let err: simd<u8, 32> = std.simd.u8x32.min(
+        std.simd.u8x32.sat_sub(d, std.simd.u8x32.splat(9u8)),
+        std.simd.u8x32.sat_sub(l, std.simd.u8x32.splat(5u8)),
+    )
+    let dm: u32 = (std.simd.u8x32.load(b, 0u64) == std.simd.u8x32.splat(45u8)).bitmask()
+    let ok: u32 = (err == std.simd.u8x32.splat(0u8)).bitmask()
+    if ok != 0xffff_ffffu32 || (dm & 0x0084_2100u32) != 0x0084_2100u32 {
+        fail parse_hyphenated_error(b, base_offset)
     }
+    pack_hex32_to_uuid(d, l)
 }
 
-/// Case-insensitive check for ASCII prefix `urn:uuid:` (9 bytes).
+/// Case-insensitive check for ASCII prefix `urn:uuid:` (9 bytes) using one 64-bit load + byte check.
 @inline
 priv fn has_urn_prefix(b: [u8]) -> bool {
     if b.len < 9u64 { return false }
-    ((b[0] | 32u8) == 117u8)
-        && ((b[1] | 32u8) == 114u8)
-        && ((b[2] | 32u8) == 110u8)
-        && (b[3] == 58u8)
-        && ((b[4] | 32u8) == 117u8)
-        && ((b[5] | 32u8) == 117u8)
-        && ((b[6] | 32u8) == 105u8)
-        && ((b[7] | 32u8) == 100u8)
+    ((std.bytes.load_u64_le(b, 0u64) | 0x2020_2020_0020_2020u64) == 0x6469_7575_3a6e_7275u64)
         && (b[8] == 58u8)
 }
 
@@ -652,22 +702,24 @@ priv fn has_urn_prefix(b: [u8]) -> bool {
 pub fn Uuid.parse_ascii(b: [u8]) -> Uuid fails { ParseError } {
     let n: u64 = b.len
     if n == 36u64 {
-        parse_hyphenated_bytes(b, 0u64)?
-    } else if n == 32u64 {
-        parse_simple_bytes(b, 0u64)?
-    } else if n == 38u64 {
+        return parse_hyphenated_bytes(b, 0u64)?
+    }
+    if n == 32u64 {
+        return parse_simple_bytes(b, 0u64)?
+    }
+    if n == 38u64 {
         if b[0] != 123u8 || b[37] != 125u8 {
             fail ParseError.InvalidBraces
         }
-        parse_hyphenated_bytes(b[1u64..37u64], 1u64)?
-    } else if n == 45u64 {
+        return parse_hyphenated_bytes(b[1u64..37u64], 1u64)?
+    }
+    if n == 45u64 {
         if !has_urn_prefix(b) {
             fail ParseError.InvalidPrefix
         }
-        parse_hyphenated_bytes(b[9u64..45u64], 9u64)?
-    } else {
-        fail ParseError.InvalidLength { expected: 36u64, found: n }
+        return parse_hyphenated_bytes(b[9u64..45u64], 9u64)?
     }
+    fail ParseError.InvalidLength { expected: 36u64, found: n }
 }
 
 /// Parse a UUID from a string in any standard format: hyphenated, simple, braced, or URN.
@@ -724,35 +776,47 @@ pub fn Uuid.parse_urn(s: str) -> Uuid fails { ParseError } {
     parse_hyphenated_bytes(b[9u64..45u64], 9u64)?
 }
 
-// --- Zero-Intermediate-Alloc Formatting ---
+// --- Zero-Intermediate-Alloc SIMD + Pair-LUT Formatting ---
 
-/// Write `count` hex digits of `word` (starting from nibble `shift_top` down by 4) into `out[off..off + count]`.
-@inline
-priv fn write_hex_nibbles(mut out: [u8], off: u64, word: u64, shift_top: u64, count: u64, upper: bool)
-    requires off + count <= out.len
-{
-    let lut: [u8; 16] = if upper { HEX_UPPER } else { HEX_LOWER }
-    let shift: u64 = shift_top
-    for i in 0u64..count {
-        out[off + i] = lut[((word >> shift) & 0x0fu64)]
-        if shift >= 4u64 {
-            shift -= 4u64
-        }
-    }
+/// Encode 16 bytes into two 16-byte ASCII hex vectors via `swizzle` nibble lookup and interleave.
+@inline(always)
+@overflow(wrap)
+priv fn enc_hex_vec16(v: simd<u8, 16>, lut: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let hi: simd<u8, 16> = std.simd.u8x16.swizzle(lut, v >> std.simd.u8x16.splat(4u8))
+    let lo: simd<u8, 16> = std.simd.u8x16.swizzle(lut, v & std.simd.u8x16.splat(15u8))
+    let o0: simd<u8, 16> = std.simd.u8x16.swizzle(hi, std.simd.u8x16.from_array(HEX_ZIP_EVEN_LO16))
+        | std.simd.u8x16.swizzle(lo, std.simd.u8x16.from_array(HEX_ZIP_ODD_LO16))
+    let o1: simd<u8, 16> = std.simd.u8x16.swizzle(hi, std.simd.u8x16.from_array(HEX_ZIP_EVEN_HI16))
+        | std.simd.u8x16.swizzle(lo, std.simd.u8x16.from_array(HEX_ZIP_ODD_HI16))
+    (o0, o1)
 }
 
-/// Write 36 hyphenated ASCII bytes of `u` starting at `out[off..off + 36]`.
-@inline
-priv fn write_hyphenated_at(u: Uuid, mut out: [u8], off: u64, upper: bool) requires off + 36u64 <= out.len {
-    write_hex_nibbles(mut out, off, u.hi, 60u64, 8u64, upper)
-    out[off + 8u64] = 45u8
-    write_hex_nibbles(mut out, off + 9u64, u.hi, 28u64, 4u64, upper)
-    out[off + 13u64] = 45u8
-    write_hex_nibbles(mut out, off + 14u64, u.hi, 12u64, 4u64, upper)
-    out[off + 18u64] = 45u8
-    write_hex_nibbles(mut out, off + 19u64, u.lo, 60u64, 4u64, upper)
-    out[off + 23u64] = 45u8
-    write_hex_nibbles(mut out, off + 24u64, u.lo, 44u64, 12u64, upper)
+/// Write 36 hyphenated ASCII bytes of `u` starting at `out[off..off + 36]` via SIMD `u8x16`
+/// swizzle + dash injection (3 disjoint stores: 16B + 16B + 4B, zero loops, zero per-byte checks).
+@inline(always)
+@overflow(wrap)
+priv fn write_hyphenated_at(u: Uuid, mut out: [u8], off: u64, upper: bool)
+    requires off <= out.len && out.len - off >= 36u64
+{
+    let raw_arr: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut raw_arr, 0u64, u.hi)
+    std.bytes.store_u64_le_slice(mut raw_arr, 8u64, u.lo)
+    let raw: simd<u8, 16> = std.simd.u8x16.from_array(raw_arr)
+    let lut: simd<u8, 16> = if upper {
+        std.simd.u8x16.from_array(HEX_UPPER)
+    } else {
+        std.simd.u8x16.from_array(HEX_LOWER)
+    }
+    let (t0, t1) = enc_hex_vec16(raw, lut)
+    let o0: simd<u8, 16> = std.simd.u8x16.swizzle(t0, std.simd.u8x16.from_array(UUID_FMT_SHUF0))
+        | std.simd.u8x16.from_array(UUID_FMT_DASH0)
+    let o1: simd<u8, 16> = std.simd.u8x16.swizzle(t0, std.simd.u8x16.from_array(UUID_FMT_SHUF1A))
+        | std.simd.u8x16.swizzle(t1, std.simd.u8x16.from_array(UUID_FMT_SHUF1B))
+        | std.simd.u8x16.from_array(UUID_FMT_DASH1)
+    let tail: u32 = u8x16_to_u32x4(t1).lane(0u64).rotate_right(16u32)
+    std.simd.u8x16.store(o0, mut out, off)
+    std.simd.u8x16.store(o1, mut out, off + 16u64)
+    std.bytes.store_u32_le_slice(mut out, off + 32u64, tail)
 }
 
 /// Format `u` as 36 hyphenated ASCII bytes directly into `out[0..36]` (zero allocations).
@@ -761,11 +825,55 @@ pub fn Uuid.write_hyphenated_bytes(u: Uuid, mut out: [u8], upper: bool) requires
     write_hyphenated_at(u, mut out, 0u64, upper)
 }
 
-/// Format `u` as 32 simple hex ASCII bytes directly into `out[0..32]` (zero allocations).
+/// Format `u` as 32 simple hex ASCII bytes directly into `out[0..32]` (zero allocations, 4 wide stores).
 @inline
+@overflow(wrap)
 pub fn Uuid.write_simple_bytes(u: Uuid, mut out: [u8], upper: bool) requires out.len >= 32u64 {
-    write_hex_nibbles(mut out, 0u64, u.hi, 60u64, 16u64, upper)
-    write_hex_nibbles(mut out, 16u64, u.lo, 60u64, 16u64, upper)
+    let hi: u64 = u.hi
+    let lo: u64 = u.lo
+    if upper {
+        let w0: u64 = HEX_ENCODE_PAIR_UPPER[(hi >> 56u64) & 255u64].to_u64()
+            | (HEX_ENCODE_PAIR_UPPER[(hi >> 48u64) & 255u64].to_u64() << 16u64)
+            | (HEX_ENCODE_PAIR_UPPER[(hi >> 40u64) & 255u64].to_u64() << 32u64)
+            | (HEX_ENCODE_PAIR_UPPER[(hi >> 32u64) & 255u64].to_u64() << 48u64)
+        let w1: u64 = HEX_ENCODE_PAIR_UPPER[(hi >> 24u64) & 255u64].to_u64()
+            | (HEX_ENCODE_PAIR_UPPER[(hi >> 16u64) & 255u64].to_u64() << 16u64)
+            | (HEX_ENCODE_PAIR_UPPER[(hi >> 8u64) & 255u64].to_u64() << 32u64)
+            | (HEX_ENCODE_PAIR_UPPER[hi & 255u64].to_u64() << 48u64)
+        let w2: u64 = HEX_ENCODE_PAIR_UPPER[(lo >> 56u64) & 255u64].to_u64()
+            | (HEX_ENCODE_PAIR_UPPER[(lo >> 48u64) & 255u64].to_u64() << 16u64)
+            | (HEX_ENCODE_PAIR_UPPER[(lo >> 40u64) & 255u64].to_u64() << 32u64)
+            | (HEX_ENCODE_PAIR_UPPER[(lo >> 32u64) & 255u64].to_u64() << 48u64)
+        let w3: u64 = HEX_ENCODE_PAIR_UPPER[(lo >> 24u64) & 255u64].to_u64()
+            | (HEX_ENCODE_PAIR_UPPER[(lo >> 16u64) & 255u64].to_u64() << 16u64)
+            | (HEX_ENCODE_PAIR_UPPER[(lo >> 8u64) & 255u64].to_u64() << 32u64)
+            | (HEX_ENCODE_PAIR_UPPER[lo & 255u64].to_u64() << 48u64)
+        std.bytes.store_u64_le_slice(mut out, 0u64, w0)
+        std.bytes.store_u64_le_slice(mut out, 8u64, w1)
+        std.bytes.store_u64_le_slice(mut out, 16u64, w2)
+        std.bytes.store_u64_le_slice(mut out, 24u64, w3)
+    } else {
+        let w0: u64 = HEX_ENCODE_PAIR_LOWER[(hi >> 56u64) & 255u64].to_u64()
+            | (HEX_ENCODE_PAIR_LOWER[(hi >> 48u64) & 255u64].to_u64() << 16u64)
+            | (HEX_ENCODE_PAIR_LOWER[(hi >> 40u64) & 255u64].to_u64() << 32u64)
+            | (HEX_ENCODE_PAIR_LOWER[(hi >> 32u64) & 255u64].to_u64() << 48u64)
+        let w1: u64 = HEX_ENCODE_PAIR_LOWER[(hi >> 24u64) & 255u64].to_u64()
+            | (HEX_ENCODE_PAIR_LOWER[(hi >> 16u64) & 255u64].to_u64() << 16u64)
+            | (HEX_ENCODE_PAIR_LOWER[(hi >> 8u64) & 255u64].to_u64() << 32u64)
+            | (HEX_ENCODE_PAIR_LOWER[hi & 255u64].to_u64() << 48u64)
+        let w2: u64 = HEX_ENCODE_PAIR_LOWER[(lo >> 56u64) & 255u64].to_u64()
+            | (HEX_ENCODE_PAIR_LOWER[(lo >> 48u64) & 255u64].to_u64() << 16u64)
+            | (HEX_ENCODE_PAIR_LOWER[(lo >> 40u64) & 255u64].to_u64() << 32u64)
+            | (HEX_ENCODE_PAIR_LOWER[(lo >> 32u64) & 255u64].to_u64() << 48u64)
+        let w3: u64 = HEX_ENCODE_PAIR_LOWER[(lo >> 24u64) & 255u64].to_u64()
+            | (HEX_ENCODE_PAIR_LOWER[(lo >> 16u64) & 255u64].to_u64() << 16u64)
+            | (HEX_ENCODE_PAIR_LOWER[(lo >> 8u64) & 255u64].to_u64() << 32u64)
+            | (HEX_ENCODE_PAIR_LOWER[lo & 255u64].to_u64() << 48u64)
+        std.bytes.store_u64_le_slice(mut out, 0u64, w0)
+        std.bytes.store_u64_le_slice(mut out, 8u64, w1)
+        std.bytes.store_u64_le_slice(mut out, 16u64, w2)
+        std.bytes.store_u64_le_slice(mut out, 24u64, w3)
+    }
 }
 
 /// Format `u` as 38 braced ASCII bytes directly into `out[0..38]` (zero allocations).

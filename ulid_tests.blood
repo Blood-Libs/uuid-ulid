@@ -140,12 +140,18 @@ test "UlidGenerator monotonic generation, clock rollback, and overflow handling"
 priv fn zero_alloc_ulid_hot_path() -> bool fails { ParseError, UlidOverflow } {
     let raw: [u8] = "01ARYZ6S41TSV4RRFFQ69G5FAV"
     let u: Ulid = Ulid.parse_ascii(raw)?
+    let u_strict: Ulid = Ulid.from_str_strict("01ARYZ6S41TSV4RRFFQ69G5FAV")?
+    let u_parts: Ulid = Ulid.from_parts(u.timestamp_ms(), u.random_parts().0, u.random_parts().1)
     let enc: [u8; 26] = u.encode_bytes()
+    let buf: [u8; 26] = [0u8; 26]
+    u.write_bytes(mut buf)
     let reparsed: Ulid = Ulid.parse_ascii(enc)?
+    let reparsed2: Ulid = Ulid.parse_ascii(buf)?
     let inc: Ulid = u.increment()?
-    u == reparsed && u < inc
+    let try_inc: Option<Ulid> = u.try_increment()
+    u == u_strict && u == u_parts && u == reparsed && u == reparsed2 && u < inc && try_inc == .Some(inc)
 }
 
-test "Ulid hot parse/encode/increment executes with zero heap allocations" {
+test "Ulid hot parse/encode/from_parts/increment executes with zero heap allocations" {
     assert zero_alloc_ulid_hot_path()?
 }

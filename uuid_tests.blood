@@ -407,15 +407,77 @@ test "Error diagnostic formatting covers every error variant" {
 
 @budget(max_heap_allocs: 0)
 priv fn zero_alloc_uuid_hot_path() -> bool fails { ParseError } {
-    let raw: [u8] = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
-    let parsed: Uuid = Uuid.parse_ascii(raw)?
-    let encoded: [u8; 36] = parsed.encode_hyphenated()
-    let reparsed: Uuid = Uuid.parse_ascii(encoded)?
-    let v5: Uuid = Uuid.v5_str(NAMESPACE_DNS, "www.example.com")
-    let v3: Uuid = Uuid.v3_str(NAMESPACE_DNS, "www.example.com")
-    parsed == reparsed && v5.version_num() == 5u8 && v3.version_num() == 3u8
+    let raw_hyph: [u8] = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    let raw_simp: [u8] = "017f22e279b07cc398c4dc0c0c07398f"
+    let raw_braced: [u8] = "{017F22E2-79B0-7CC3-98C4-DC0C0C07398F}"
+    let raw_urn: [u8] = "URN:UUID:017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+
+    let p1: Uuid = Uuid.parse_ascii(raw_hyph)?
+    let p2: Uuid = Uuid.parse_ascii(raw_simp)?
+    let p3: Uuid = Uuid.parse_ascii(raw_braced)?
+    let p4: Uuid = Uuid.parse_ascii(raw_urn)?
+
+    let b36: [u8; 36] = [0u8; 36]
+    p1.write_hyphenated_bytes(mut b36, false)
+    let b32: [u8; 32] = [0u8; 32]
+    p1.write_simple_bytes(mut b32, true)
+    let b38: [u8; 38] = [0u8; 38]
+    p1.write_braced_bytes(mut b38, false)
+    let b45: [u8; 45] = [0u8; 45]
+    p1.write_urn_bytes(mut b45, false)
+
+    let reparsed: Uuid = Uuid.parse_ascii(b36)?
+    let reparsed_s: Uuid = Uuid.parse_ascii(b32)?
+    let reparsed_b: Uuid = Uuid.parse_ascii(b38)?
+    let reparsed_u: Uuid = Uuid.parse_ascii(b45)?
+
+    let v7a: Uuid = Uuid.v7(1_645_557_742_000u64, 0x0cc3u16, 0x18c4_dc0c_0c07_398fu64)
+    let r10: [u8; 10] = [0xfcu8, 0xc3u8, 0xd8u8, 0xc4u8, 0xdcu8, 0x0cu8, 0x0cu8, 0x07u8, 0x39u8, 0x8fu8]
+    let v7b: Uuid = Uuid.v7_from_bytes(1_645_557_742_000u64, r10)
+
+    let short_name: [u8] = "www.example.com"
+    let med_name: [u8] = "https://service-42.tenant-17.example.org/v2/resources/1234/key-0123456789abcdef"
+    let long_name: [u8; 260] = [97u8; 260]
+    let v3_s: Uuid = Uuid.v3(NAMESPACE_DNS, short_name)
+    let v3_m: Uuid = Uuid.v3(NAMESPACE_DNS, med_name)
+    let v3_l: Uuid = Uuid.v3(NAMESPACE_DNS, long_name)
+    let v5_s: Uuid = Uuid.v5(NAMESPACE_URL, short_name)
+    let v5_m: Uuid = Uuid.v5(NAMESPACE_URL, med_name)
+    let v5_l: Uuid = Uuid.v5(NAMESPACE_URL, long_name)
+
+    p1 == p2 && p2 == p3 && p3 == p4
+        && p1 == reparsed && p1 == reparsed_s && p1 == reparsed_b && p1 == reparsed_u
+        && v7a == v7b && v7a == p1
+        && v3_s.version_num() == 3u8 && v3_m.version_num() == 3u8 && v3_l.version_num() == 3u8
+        && v5_s.version_num() == 5u8 && v5_m.version_num() == 5u8 && v5_l.version_num() == 5u8
 }
 
-test "Uuid hot parse/encode/v3/v5 paths execute with zero heap allocations" {
+test "Uuid hot parse/encode/v7/v3/v5 paths execute with zero heap allocations" {
     assert zero_alloc_uuid_hot_path()?
+}
+
+test "Uuid v3 streaming MD5 and v5 one-shot/streaming SHA-1 match std.crypto across all block boundaries" {
+    let sample: [u8; 260] = [0u8; 260]
+    for i in 0u64..260u64 {
+        sample[i] = (33u64 + (i * 13u64) % 90u64).to_u8()
+    }
+    let lengths: [u64; 18] = [
+        0u64, 1u64, 15u64, 39u64, 40u64, 46u64, 47u64, 48u64, 49u64,
+        55u64, 56u64, 63u64, 64u64, 79u64, 103u64, 104u64, 112u64, 260u64,
+    ]
+    let ns_bytes: [u8; 16] = NAMESPACE_URL.to_bytes()
+    for len in lengths {
+        let name: [u8] = sample[0u64..len]
+        let combined: Vec<u8> = Vec.with_capacity<u8>(16u64 + len)
+        for i in 0u64..16u64 { combined.push(ns_bytes[i]) }
+        for i in 0u64..len { combined.push(name[i]) }
+
+        let ref_md5: [u8; 16] = std.crypto.md5(combined.view_of())
+        let expected_v3: Uuid = stamp_version_variant(load_u64_be(ref_md5, 0u64), load_u64_be(ref_md5, 8u64), 3u64)
+        assert Uuid.v3(NAMESPACE_URL, name) == expected_v3
+
+        let ref_sha1: [u8; 20] = std.crypto.sha1(combined.view_of())
+        let expected_v5: Uuid = stamp_version_variant(load_u64_be(ref_sha1, 0u64), load_u64_be(ref_sha1, 8u64), 5u64)
+        assert Uuid.v5(NAMESPACE_URL, name) == expected_v5
+    }
 }
