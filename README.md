@@ -141,6 +141,27 @@ By design, `uuid_ulid` declares `caps: []` and performs **zero ambient I/O** —
 2. **Deterministic, reproducible tests and simulations** via `SplitMix64`, `Xoroshiro128`, `UuidGenerator`, `UlidGenerator`, `KsuidGenerator`, and `NanoIdGenerator`.
 3. **Clear security boundaries:** `SplitMix64` and `Xoroshiro128` are fast **non-cryptographic** PRNGs. For security-sensitive production tokens or unguessable IDs, obtain entropy from your host's CSPRNG (such as `std.sys.Random.bytes`) and pass it to `Uuid.v4_from_bytes`, `Uuid.v7_from_bytes`, `Ulid.from_parts`, `Ksuid.from_parts`, or `nanoid_from_bytes`.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `uuid-rs/uuid` 1.30 + `dylanhart/ulid-rs` 3.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`10695200056386755406`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Parse & hyphenate 400 RFC 9562 UUIDs (v1–v8, simple/braced/URN/hyphenated), derive 200 UUIDv3 (MD5) + 200 UUIDv5 (SHA-1) namespace hashes, and parse, monotonically increment, and Crockford Base32 encode 400 ULIDs.
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.830 ms/call | 1.049 ms/call | **Blood 1.26× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2152 KiB | 2440 KiB | -12% |
+| **Native ELF binary** (stripped release) | 170.0 KiB | 312.4 KiB | -46% |
+| **Release build time** (cold) | 1.8s | 6.4s | 3.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.398 ms/call | 1.380 ms/call | Rust 1.01× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 35.4 KiB / **12.9 KiB** | 32.4 KiB / 13.3 KiB | -3% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 24.1 KiB / **10.1 KiB** | 29.1 KiB / 12.7 KiB | -21% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0` (1.85s) | — | 0 failed, 0 refused |
+
+> **Honest note:** With `0 unsafe`, `0` external deps, and `@budget(max_heap_allocs: 0)` zero-alloc hot paths, Blood beats Rust `uuid` + `ulid` by **1.26× natively** (`0.830 ms` vs `1.049 ms`), ties in WASM32 (`1.398 ms` vs `1.380 ms`), and compiles down to **`10.1 KiB`** `Oz` gzipped WASM (smallest in the entire org, -21%), -46% ELF, and -12% RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License
 
 Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for upstream attribution and specification credits.
