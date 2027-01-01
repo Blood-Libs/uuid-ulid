@@ -1,0 +1,30 @@
+# uuid-ulid (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 9562 UUID (v1-v8), ULID, KSUID, Snowflake, and NanoID with zero-alloc hot paths
+
+- Version: v0.2.0
+- Package name: uuid_ulid
+- Install: `blood pkg add github:Blood-Libs/uuid-ulid@v0.2.0 --name uuid_ulid`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Math, DSP & Stats
+- Repository: https://github.com/Blood-Libs/uuid-ulid
+- Docs: https://blood-libs.github.io/uuid-ulid/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.734 ms vs Rust 1.038 ms (1.41x Rust/Blood)
+- WASM32: Blood 1.013 ms vs Rust 1.202 ms
+- Native ELF: Blood 169.5 KiB vs Rust 312.4 KiB (-46%)
+- Peak RSS: Blood 2376 KiB vs Rust 2440 KiB (-3%)
+
+## Modules (9 source files, 4360 LOC, 6 pub fn)
+- `error.blood` (90 LOC, 0 pub fn, 4 pub types)
+- `ksuid.blood` (294 LOC, 0 pub fn, 5 pub types)
+- `lut.blood` (264 LOC, 0 pub fn, 0 pub types)
+- `md5_fast.blood` (198 LOC, 0 pub fn, 0 pub types)
+- `nanoid.blood` (232 LOC, 4 pub fn, 7 pub types)
+- `prng.blood` (216 LOC, 0 pub fn, 2 pub types)
+- `snowflake.blood` (391 LOC, 0 pub fn, 7 pub types)
+- `ulid.blood` (507 LOC, 0 pub fn, 4 pub types)
+- `uuid.blood` (1128 LOC, 2 pub fn, 9 pub types)
