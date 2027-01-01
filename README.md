@@ -1,8 +1,18 @@
 # uuid_ulid
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/uuid-ulid@v0.2.0 --name uuid_ulid` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/uuid-ulid/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/uuid-ulid/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/uuid-ulid@v0.2.0 --name uuid_ulid`
+> **Docs & Benchmarks:** [blood-libs.github.io/uuid-ulid/](https://blood-libs.github.io/uuid-ulid/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Data, Formats & Docs
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.734 ms | 1.038 ms | **Blood 1.41× faster** |
+| WASM32 `Oz` gz | 9.5 KiB | 12.7 KiB | -25% |
+| Native ELF / RSS | 169.5 KiB / 2376 KiB | 312.4 KiB / 2440 KiB | -46% ELF |
+| LLVM Tests | 36/36 passed (1.85s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood `v0.0.26` modern identifier toolkit covering **RFC 9562 UUID (v1–v8, nil, max)**, **ULID (Crockford Base32)**, **KSUID (Segment Base62)**, **64-bit Snowflake (Twitter, Discord, custom)**, **NanoID (unbiased rejection sampling)**, and deterministic **PRNGs (`SplitMix64`, `Xoroshiro128++`)**.
 
@@ -144,7 +154,7 @@ By design, `uuid_ulid` declares `caps: []` and performs **zero ambient I/O** —
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `uuid-rs/uuid` 1.30 + `dylanhart/ulid-rs` 3.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`10695200056386755406`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `uuid-rs/uuid` 1.30 + `dylanhart/ulid-rs` 3.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`10695200056386755406`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse & hyphenate 400 RFC 9562 UUIDs (v1–v8, simple/braced/URN/hyphenated), derive 200 UUIDv3 (MD5) + 200 UUIDv5 (SHA-1) namespace hashes, and parse, monotonically increment, and Crockford Base32 encode 400 ULIDs.
 
